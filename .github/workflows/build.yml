@@ -1,10 +1,18 @@
-name: Build ImmortalWrt 25.12 
+name: Build ImmortalWrt 25.12 (360 T6GS + NetRandom LuCI)
 
 on:
   workflow_dispatch:
     inputs:
       ssh:
         description: '开启 SSH 进行 menuconfig'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      randomize_boot:
+        description: '默认启用断电重启自动无序 (随机IP/MAC)'
         required: true
         default: 'true'
         type: choice
@@ -48,26 +56,479 @@ jobs:
         sudo apt-get install -y \
           build-essential clang flex bison g++ gawk \
           gcc-multilib g++-multilib gettext git \
-          libncurses5-dev libncursesw5-dev libssl-dev \
+          libncurses-dev libssl-dev \
           python3-setuptools python3-dev \
-          python3-pkg-resources swig rsync unzip zlib1g-dev \
-          file wget libelf-dev libtool-bin ecj fastjar \
-          java-propose-classpath python3-pyelftools \
-          xsltproc mkisofs protobuf-compiler \
-          golang-go ccache zstd
+          swig rsync unzip zlib1g-dev \
+          file wget libelf-dev libtool-bin \
+          python3-pyelftools xsltproc \
+          protobuf-compiler golang-go zstd
 
     - name: 更新 feeds 并引入主流代理官方源
       run: |
         git checkout -- feeds.conf.default
-        echo "src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git" >> feeds.conf.default
-        echo "src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git" >> feeds.conf.default
+        echo "src-git passwall_packages https://github.com/OpenWrt-Passwall/openwrt-passwall-packages.git" >> feeds.conf.default
+        echo "src-git passwall https://github.com/OpenWrt-Passwall/openwrt-passwall.git" >> feeds.conf.default
         echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git" >> feeds.conf.default
         echo "src-git openclash https://github.com/vernesong/OpenClash.git" >> feeds.conf.default
         ./scripts/feeds update -a
         ./scripts/feeds install -a
         ./scripts/feeds install -a -f -p passwall_packages
 
-    - name: 校验 360 T6GS 并加载默认配置
+    - name: 生成原生 LuCI 插件 luci-app-netrandom
+      env:
+        RANDOMIZE_BOOT: ${{ github.event.inputs.randomize_boot }}
+      run: |
+        PKG_DIR="package/luci-app-netrandom"
+        rm -rf "$PKG_DIR"
+        mkdir -p \
+          "$PKG_DIR/htdocs/luci-static/resources/view/netrandom" \
+          "$PKG_DIR/root/etc/config" \
+          "$PKG_DIR/root/etc/init.d" \
+          "$PKG_DIR/root/etc/uci-defaults" \
+          "$PKG_DIR/root/usr/bin" \
+          "$PKG_DIR/root/usr/share/luci/menu.d" \
+          "$PKG_DIR/root/usr/share/rpcd/acl.d"
+
+        BOOT_VAL="1"
+        [ "$RANDOMIZE_BOOT" != "true" ] && BOOT_VAL="0"
+
+        cat << 'EOF' > "$PKG_DIR/Makefile"
+        include $(TOPDIR)/rules.mk
+
+        PKG_NAME:=luci-app-netrandom
+        PKG_VERSION:=1.0.0
+        PKG_RELEASE:=1
+        PKG_LICENSE:=Apache-2.0
+
+        LUCI_TITLE:=LuCI support for NetRandom (Random IP and MAC)
+        LUCI_PKGARCH:=all
+        LUCI_DEPENDS:=+luci-base +ip-full
+
+        include $(TOPDIR)/feeds/luci/luci.mk
+
+        # call BuildPackage - OpenWrt buildroot signature
+        EOF
+
+        cat << EOF > "$PKG_DIR/root/etc/config/netrandom"
+        config netrandom 'config'
+          option enabled '${BOOT_VAL}'
+          option random_ip '1'
+          option random_lan_mac '1'
+          option random_wan_mac '1'
+          option random_wifi_mac '1'
+          option ip_min '20'
+          option ip_max '240'
+          option exclude_octets '100'
+        EOF
+
+        cat << 'EOF' > "$PKG_DIR/root/usr/bin/netrandom.sh"
+        #!/bin/sh
+
+        ACTION="${1:-run}"
+        NO_RELOAD=0
+        [ "$2" = "--no-reload" ] || [ "$1" = "--no-reload" ] && NO_RELOAD=1
+
+        LAN_DEV=$(uci -q get network.lan.device)
+        [ -z "$LAN_DEV" ] && LAN_DEV="br-lan"
+        WAN_DEV=$(uci -q get network.wan.device)
+
+        get_iface_mac() {
+          dev="$1"
+          if [ -n "$dev" ] && [ -r "/sys/class/net/${dev}/address" ]; then
+            tr 'a-z' 'A-Z' < "/sys/class/net/${dev}/address"
+          else
+            echo ""
+          fi
+        }
+
+        get_lan_ip() {
+          ip_now=$(ip -4 addr show dev "$LAN_DEV" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
+          [ -z "$ip_now" ] && ip_now=$(uci -q get network.lan.ipaddr)
+          echo "$ip_now"
+        }
+
+        if [ "$ACTION" = "status" ]; then
+          cur_ip=$(get_lan_ip)
+          cur_lan_mac=$(get_iface_mac "$LAN_DEV")
+          cur_wan_mac=$(get_iface_mac "$WAN_DEV")
+          boot_en=$(uci -q get netrandom.config.enabled)
+          [ -z "$boot_en" ] && boot_en="0"
+          printf '{"lan_dev":"%s","lan_ip":"%s","lan_mac":"%s","wan_dev":"%s","wan_mac":"%s","boot_enabled":"%s"}\n' \
+            "$LAN_DEV" "${cur_ip:-未知}" "${cur_lan_mac:-未知}" "${WAN_DEV:-未配置}" "${cur_wan_mac:-未检测到}" "$boot_en"
+          exit 0
+        fi
+
+        gen_mac() {
+          set -- "C8:3A:35" "EC:41:18" "9C:A6:15" "50:D2:F5" "B0:95:8E" "D4:6E:0E" "F4:83:CD" "34:CE:00"
+          r=$(hexdump -v -n 1 -e '1/1 "%u"' /dev/urandom)
+          idx=$(( (r % $#) + 1 ))
+          eval "oui=\${$idx}"
+          tail=$(hexdump -v -n 3 -e '1/1 ":%02X"' /dev/urandom)
+          echo "${oui}${tail}"
+        }
+
+        set_device_mac() {
+          target_dev="$1"
+          new_mac="$2"
+          found=""
+          for sec in $(uci show network 2>/dev/null | sed -n 's/^network\.\([^.=]*\)=device$/\1/p'); do
+            if [ "$(uci -q get "network.${sec}.name")" = "$target_dev" ]; then
+              uci set "network.${sec}.macaddr=${new_mac}"
+              found=1
+              break
+            fi
+          done
+          if [ -z "$found" ]; then
+            sec=$(uci add network device)
+            uci set "network.${sec}.name=${target_dev}"
+            uci set "network.${sec}.macaddr=${new_mac}"
+          fi
+        }
+
+        DO_IP=$(uci -q get netrandom.config.random_ip); [ -z "$DO_IP" ] && DO_IP="1"
+        DO_LAN_MAC=$(uci -q get netrandom.config.random_lan_mac); [ -z "$DO_LAN_MAC" ] && DO_LAN_MAC="1"
+        DO_WAN_MAC=$(uci -q get netrandom.config.random_wan_mac); [ -z "$DO_WAN_MAC" ] && DO_WAN_MAC="1"
+        DO_WIFI_MAC=$(uci -q get netrandom.config.random_wifi_mac); [ -z "$DO_WIFI_MAC" ] && DO_WIFI_MAC="1"
+        IP_MIN=$(uci -q get netrandom.config.ip_min)
+        IP_MAX=$(uci -q get netrandom.config.ip_max)
+        EXCLUDES=$(uci -q get netrandom.config.exclude_octets | tr ',' ' ')
+
+        case "$IP_MIN" in ''|*[!0-9]*) IP_MIN=20 ;; esac
+        case "$IP_MAX" in ''|*[!0-9]*) IP_MAX=240 ;; esac
+        [ "$IP_MIN" -lt 2 ] && IP_MIN=2
+        [ "$IP_MAX" -gt 254 ] && IP_MAX=254
+        [ "$IP_MIN" -ge "$IP_MAX" ] && { IP_MIN=20; IP_MAX=240; }
+        SPAN=$(( IP_MAX - IP_MIN + 1 ))
+
+        CUR_LAN_IP=$(get_lan_ip)
+        CUR_OCTET=$(echo "$CUR_LAN_IP" | cut -d. -f3)
+
+        WAN_OCTET=""
+        if [ -n "$WAN_DEV" ]; then
+          WAN_IP=$(ip -4 addr show dev "$WAN_DEV" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
+          case "$WAN_IP" in
+            192.168.*) WAN_OCTET=$(echo "$WAN_IP" | cut -d. -f3) ;;
+          esac
+        fi
+
+        NET_CHANGED=0
+        IP_CHANGED=0
+        WIFI_CHANGED=0
+        OUT_IP="$CUR_LAN_IP"
+        OUT_LAN_MAC="未变更"
+        OUT_WAN_MAC="未变更"
+
+        if [ "$DO_IP" = "1" ]; then
+          tries=0
+          picked=""
+          while [ "$tries" -lt 64 ]; do
+            tries=$((tries + 1))
+            r=$(hexdump -v -n 1 -e '1/1 "%u"' /dev/urandom)
+            OCTET=$(( (r % SPAN) + IP_MIN ))
+            [ "$OCTET" = "$CUR_OCTET" ] && continue
+            [ -n "$WAN_OCTET" ] && [ "$OCTET" = "$WAN_OCTET" ] && continue
+            skip=0
+            for ex in $EXCLUDES; do
+              [ "$OCTET" = "$ex" ] && skip=1 && break
+            done
+            [ "$skip" = "1" ] && continue
+            picked="$OCTET"
+            break
+          done
+          if [ -n "$picked" ]; then
+            OUT_IP="192.168.${picked}.1"
+            uci set "network.lan.ipaddr=${OUT_IP}"
+            NET_CHANGED=1
+            IP_CHANGED=1
+          fi
+        fi
+
+        if [ "$DO_LAN_MAC" = "1" ]; then
+          OUT_LAN_MAC=$(gen_mac)
+          set_device_mac "$LAN_DEV" "$OUT_LAN_MAC"
+          uci -q delete network.lan.macaddr
+          NET_CHANGED=1
+        fi
+
+        if [ "$DO_WAN_MAC" = "1" ] && [ -n "$WAN_DEV" ]; then
+          OUT_WAN_MAC=$(gen_mac)
+          set_device_mac "$WAN_DEV" "$OUT_WAN_MAC"
+          uci -q delete network.wan.macaddr
+          NET_CHANGED=1
+        fi
+
+        [ "$NET_CHANGED" = "1" ] && uci commit network
+
+        if [ "$DO_WIFI_MAC" = "1" ] && [ -f /etc/config/wireless ]; then
+          for wsec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+            uci set "wireless.${wsec}.macaddr=$(gen_mac)"
+            WIFI_CHANGED=1
+          done
+          [ "$WIFI_CHANGED" = "1" ] && uci commit wireless
+        fi
+
+        [ "$NET_CHANGED" = "1" ] && rm -f /tmp/dhcp.leases
+        logger -t netrandom "Applied IP=${OUT_IP} LAN_MAC=${OUT_LAN_MAC} WAN_MAC=${OUT_WAN_MAC} WIFI=${WIFI_CHANGED}"
+
+        if [ "$NO_RELOAD" = "1" ]; then
+          exit 0
+        fi
+
+        printf '{"lan_ip":"%s","lan_mac":"%s","wan_mac":"%s","ip_changed":"%s","wifi_changed":"%s"}\n' \
+          "${OUT_IP:-192.168.1.1}" "$OUT_LAN_MAC" "$OUT_WAN_MAC" "$IP_CHANGED" "$WIFI_CHANGED"
+
+        if [ "$NET_CHANGED" = "1" ] || [ "$WIFI_CHANGED" = "1" ]; then
+          (
+            sleep 2
+            if [ "$NET_CHANGED" = "1" ]; then
+              /etc/init.d/network restart
+              sleep 2
+              /etc/init.d/dnsmasq restart
+            fi
+            [ "$WIFI_CHANGED" = "1" ] && command -v wifi >/dev/null 2>&1 && wifi reload
+            [ "$(uci -q get nikki.config.enabled)" = "1" ] && [ -x /etc/init.d/nikki ] && /etc/init.d/nikki restart
+            [ "$(uci -q get passwall.@global[0].enabled)" = "1" ] && [ -x /etc/init.d/passwall ] && /etc/init.d/passwall restart
+            [ "$(uci -q get openclash.config.enable)" = "1" ] && [ -x /etc/init.d/openclash ] && /etc/init.d/openclash restart
+            [ "$(uci -q get homeproxy.config.enabled)" = "1" ] && [ -x /etc/init.d/homeproxy ] && /etc/init.d/homeproxy restart
+          ) </dev/null >/dev/null 2>&1 &
+        fi
+        EOF
+        chmod 755 "$PKG_DIR/root/usr/bin/netrandom.sh"
+
+        cat << 'EOF' > "$PKG_DIR/root/etc/init.d/netrandom"
+        #!/bin/sh /etc/rc.common
+
+        START=18
+
+        boot() {
+          if [ ! -f /etc/netrandom.initialized ]; then
+            touch /etc/netrandom.initialized
+            exit 0
+          fi
+          [ "$(uci -q get netrandom.config.enabled)" = "1" ] || exit 0
+          /usr/bin/netrandom.sh run --no-reload
+        }
+
+        start() {
+          /usr/bin/netrandom.sh run
+        }
+
+        stop() {
+          :
+        }
+        EOF
+        chmod 755 "$PKG_DIR/root/etc/init.d/netrandom"
+
+        cat << 'EOF' > "$PKG_DIR/root/etc/uci-defaults/40_luci-netrandom"
+        #!/bin/sh
+        [ -x /etc/init.d/netrandom ] && /etc/init.d/netrandom enable
+        exit 0
+        EOF
+        chmod 755 "$PKG_DIR/root/etc/uci-defaults/40_luci-netrandom"
+
+        cat << 'EOF' > "$PKG_DIR/root/usr/share/luci/menu.d/luci-app-netrandom.json"
+        {
+          "admin/network/netrandom": {
+            "title": "无序路由",
+            "order": 95,
+            "action": {
+              "type": "view",
+              "path": "netrandom/config"
+            },
+            "depends": {
+              "acl": [ "luci-app-netrandom" ],
+              "uci": { "netrandom": true }
+            }
+          }
+        }
+        EOF
+
+        cat << 'EOF' > "$PKG_DIR/root/usr/share/rpcd/acl.d/luci-app-netrandom.json"
+        {
+          "luci-app-netrandom": {
+            "description": "Grant UCI and exec access for luci-app-netrandom",
+            "read": {
+              "uci": [ "netrandom", "network" ],
+              "file": {
+                "/usr/bin/netrandom.sh": [ "exec" ]
+              }
+            },
+            "write": {
+              "uci": [ "netrandom" ],
+              "file": {
+                "/usr/bin/netrandom.sh": [ "exec" ]
+              }
+            }
+          }
+        }
+        EOF
+
+        cat << 'EOF' > "$PKG_DIR/htdocs/luci-static/resources/view/netrandom/config.js"
+        'use strict';
+        'require view';
+        'require form';
+        'require uci';
+        'require fs';
+        'require ui';
+
+        return view.extend({
+          load: function() {
+            return Promise.all([
+              uci.load('netrandom'),
+              fs.exec('/usr/bin/netrandom.sh', ['status']).catch(function() { return {}; })
+            ]);
+          },
+
+          parseJson: function(res) {
+            try {
+              if (res && res.stdout)
+                return JSON.parse(res.stdout.trim());
+            } catch (e) {}
+            return {};
+          },
+
+          render: function(data) {
+            var self = this;
+            var st = this.parseJson(data[1]);
+            var m, s, o;
+
+            m = new form.Map('netrandom', '无序路由',
+              '随机化路由器局域网网段、LAN/WAN MAC 地址及 Wi-Fi BSSID。修改下方开关或网段范围后，请先点击页面底部“保存并应用”，再点击立即刷新。');
+
+            s = m.section(form.NamedSection, 'config', 'netrandom', '状态与策略配置');
+            s.anonymous = true;
+            s.addremove = false;
+
+            o = s.option(form.DummyValue, '_lan_ip', '当前 LAN 网关 IP');
+            o.cfgvalue = function() { return st.lan_ip || '未知'; };
+
+            o = s.option(form.DummyValue, '_lan_mac', '当前 LAN MAC (' + (st.lan_dev || 'br-lan') + ')');
+            o.cfgvalue = function() { return st.lan_mac || '未知'; };
+
+            o = s.option(form.DummyValue, '_wan_mac', '当前 WAN MAC (' + (st.wan_dev || 'wan') + ')');
+            o.cfgvalue = function() { return st.wan_mac || '未检测到'; };
+
+            o = s.option(form.Button, '_run_now', '手动一键无序');
+            o.inputtitle = '立即随机刷新 IP / MAC';
+            o.inputstyle = 'apply';
+            o.onclick = ui.createHandlerFn(this, function() {
+              return fs.exec('/usr/bin/netrandom.sh', ['run']).then(function(res) {
+                var out = self.parseJson(res);
+                if (res.code !== 0 || !out.lan_ip) {
+                  ui.addNotification(null, E('p', '执行失败：' + (res.stderr || res.stdout || ('退出码 ' + res.code))), 'error');
+                  return;
+                }
+                var targetUrl = 'http://' + out.lan_ip;
+                ui.showModal('正在应用新的无序网络特征', [
+                  E('p', '路由器将在 2 秒后重启网络接口并刷新 DHCP 租约，当前连接会短暂断开：'),
+                  E('ul', {}, [
+                    E('li', {}, [E('strong', {}, '目标网关 IP：'), out.lan_ip + (out.ip_changed === '1' ? ' (已更换)' : ' (未变更)')]),
+                    E('li', {}, [E('strong', {}, 'LAN MAC：'), out.lan_mac || '未变更']),
+                    E('li', {}, [E('strong', {}, 'WAN MAC：'), out.wan_mac || '未变更']),
+                    E('li', {}, [E('strong', {}, 'Wi-Fi BSSID：'), out.wifi_changed === '1' ? '已随机刷新' : '未变更'])
+                  ]),
+                  E('p', {}, [
+                    '待电脑或手机重新获取 IP 后，请访问：',
+                    E('a', { 'href': targetUrl, 'target': '_blank', 'rel': 'noopener' }, targetUrl)
+                  ]),
+                  E('div', { 'class': 'right' }, [
+                    E('button', {
+                      'class': 'btn cbi-button-positive',
+                      'click': function() { window.location.href = targetUrl; }
+                    }, '前往后台 (' + out.lan_ip + ')'),
+                    ' ',
+                    E('button', {
+                      'class': 'btn',
+                      'click': ui.hideModal
+                    }, '关闭')
+                  ])
+                ]);
+              }).catch(function(err) {
+                ui.addNotification(null, E('p', '调用失败：' + err.message), 'error');
+              });
+            });
+
+            o = s.option(form.Flag, 'enabled', '断电 / 重启自动无序',
+              '开启后每次通电重启会在网络初始化前自动随机刷新特征（首次刷机开机保持默认网关 192.168.1.1 便于初始配置）。');
+            o.rmempty = false;
+
+            o = s.option(form.Flag, 'random_ip', '随机更换 LAN 网关网段',
+              '在下方范围内随机生成 192.168.X.1，自动避开当前网段与上级 WAN 网段。');
+            o.rmempty = false;
+
+            o = s.option(form.Flag, 'random_lan_mac', '随机更换 LAN (br-lan) MAC');
+            o.rmempty = false;
+
+            o = s.option(form.Flag, 'random_wan_mac', '随机更换 WAN 口 MAC');
+            o.rmempty = false;
+
+            o = s.option(form.Flag, 'random_wifi_mac', '随机更换 Wi-Fi BSSID (无线 MAC)');
+            o.rmempty = false;
+
+            o = s.option(form.Value, 'ip_min', '网段第三位最小值', '默认 20（即 192.168.20.1 起），建议避开 0 与 1。');
+            o.datatype = 'range(2,253)';
+            o.default = '20';
+            o.depends('random_ip', '1');
+
+            o = s.option(form.Value, 'ip_max', '网段第三位最大值', '默认 240（即 192.168.240.1 止）。');
+            o.datatype = 'range(3,254)';
+            o.default = '240';
+            o.depends('random_ip', '1');
+
+            o = s.option(form.Value, 'exclude_octets', '排除网段列表',
+              '多个网段用空格或逗号分隔（例如 100,101），刷新时自动跳过这些 192.168.X.1。');
+            o.placeholder = '100';
+            o.depends('random_ip', '1');
+
+            return m.render();
+          }
+        });
+        EOF
+
+        # CI 阶段三重语法校验（Shell / JSON / LuCI JS 函数体）
+        sh -n "$PKG_DIR/root/usr/bin/netrandom.sh"
+        sh -n "$PKG_DIR/root/etc/init.d/netrandom"
+        sh -n "$PKG_DIR/root/etc/uci-defaults/40_luci-netrandom"
+        python3 -m json.tool "$PKG_DIR/root/usr/share/luci/menu.d/luci-app-netrandom.json" >/dev/null
+        python3 -m json.tool "$PKG_DIR/root/usr/share/rpcd/acl.d/luci-app-netrandom.json" >/dev/null
+        if command -v node >/dev/null 2>&1; then
+          node -e 'const fs = require("fs"); new Function(fs.readFileSync(process.argv[1], "utf8"));' \
+            "$PKG_DIR/htdocs/luci-static/resources/view/netrandom/config.js"
+        fi
+
+    - name: 注入 360 T6GS (MT7621) 开机性能调优脚本
+      run: |
+        mkdir -p files/etc/uci-defaults files/etc/sysctl.d
+
+        cat << 'EOF' > files/etc/uci-defaults/99-t6gs-optimize
+        #!/bin/sh
+        if uci -q get firewall.@defaults[0] >/dev/null; then
+          uci set firewall.@defaults[0].flow_offloading=0
+          uci set firewall.@defaults[0].flow_offloading_hw=0
+          uci set firewall.@defaults[0].fullcone=1
+          uci commit firewall
+        fi
+        if uci -q get network.globals >/dev/null; then
+          uci set network.globals.packet_steering=1
+          uci commit network
+        fi
+        if uci -q get irqbalance.irqbalance >/dev/null; then
+          uci set irqbalance.irqbalance.enabled=1
+          uci commit irqbalance
+        fi
+        exit 0
+        EOF
+        chmod 755 files/etc/uci-defaults/99-t6gs-optimize
+        sh -n files/etc/uci-defaults/99-t6gs-optimize
+
+        cat << 'EOF' > files/etc/sysctl.d/99-t6gs-optimize.conf
+        net.core.default_qdisc=fq_codel
+        net.ipv4.tcp_congestion_control=bbr
+        net.netfilter.nf_conntrack_max=32768
+        vm.swappiness=80
+        EOF
+
+    - name: 校验 360 T6GS 与插件并加载默认配置
       run: |
         rm -rf tmp
         if [ -f "config/.config" ]; then
@@ -79,14 +540,34 @@ jobs:
             'CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs=y' \
             'CONFIG_PACKAGE_luci=y' \
             'CONFIG_PACKAGE_uhttpd=y' \
+            'CONFIG_PACKAGE_default-settings-chn=y' \
             'CONFIG_LUCI_LANG_zh_Hans=y' \
+            '# CONFIG_PACKAGE_dnsmasq is not set' \
+            'CONFIG_PACKAGE_dnsmasq-full=y' \
+            'CONFIG_PACKAGE_dnsmasq_full_nftset=y' \
+            'CONFIG_PACKAGE_ca-bundle=y' \
+            'CONFIG_PACKAGE_curl=y' \
+            'CONFIG_PACKAGE_ip-full=y' \
+            'CONFIG_PACKAGE_kmod-nft-tproxy=y' \
+            'CONFIG_PACKAGE_kmod-nft-socket=y' \
+            'CONFIG_PACKAGE_kmod-inet-diag=y' \
+            'CONFIG_PACKAGE_kmod-tun=y' \
+            'CONFIG_PACKAGE_kmod-dummy=y' \
+            'CONFIG_PACKAGE_luci-app-nikki=y' \
+            'CONFIG_PACKAGE_luci-app-netrandom=y' \
             'CONFIG_PACKAGE_zram-swap=y' \
+            'CONFIG_PACKAGE_luci-app-ramfree=y' \
+            'CONFIG_PACKAGE_luci-app-irqbalance=y' \
+            'CONFIG_PACKAGE_kmod-nft-offload=y' \
+            'CONFIG_PACKAGE_kmod-nft-fullcone=y' \
+            'CONFIG_PACKAGE_kmod-tcp-bbr=y' \
             'CONFIG_PACKAGE_luci-app-ttyd=y' \
             'CONFIG_PACKAGE_luci-app-upnp=y' \
-            'CONFIG_PACKAGE_luci-app-nikki=y' > .config
+            'CONFIG_PACKAGE_htop=y' > .config
         fi
         make defconfig
         grep -q "DEVICE_qihoo_360t6gs" tmp/.targetinfo || { echo "错误：未检测到 360t6gs，请检查 mt7621.mk！"; exit 1; }
+        grep -q "Package: luci-app-netrandom" tmp/.packageinfo || { echo "错误：未识别到 luci-app-netrandom 软件包！"; exit 1; }
 
     - name: SSH 连接
       if: github.event.inputs.ssh == 'true'
@@ -95,22 +576,9 @@ jobs:
       with:
         limit-access-to-actor: true
 
-    - name: 缓存编译环境与源码
-      uses: actions/cache@v4
-      with:
-        path: |
-          dl
-          .ccache
-        key: immortalwrt-25.12-mt7621-v1-${{ github.run_id }}
-        restore-keys: |
-          immortalwrt-25.12-mt7621-v1-
-
     - name: 同步配置并下载源码
       run: |
-        mkdir -p dl .ccache
-        printf '%s\n' 'CONFIG_DEVEL=y' 'CONFIG_CCACHE=y' >> .config
         make defconfig
-        grep -qx "CONFIG_CCACHE=y" .config || { echo "错误：CCACHE 未成功启用！"; exit 1; }
         grep -qx "CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs=y" .config || { echo "错误：.config 未选中 360t6gs，已中止编译！"; exit 1; }
         ! grep -qx "CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "错误：检测到开启了多设备编译，已中止！"; exit 1; }
         make download -j$(nproc)
@@ -119,7 +587,6 @@ jobs:
     - name: 编译固件
       run: |
         make -j$(nproc) || make -j1 V=s
-        CCACHE_DIR="$PWD/.ccache" ccache -s || true
 
     - name: 整理 360 T6GS 输出文件
       run: |
