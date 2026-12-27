@@ -1,36 +1,31 @@
-name: Build ImmortalWrt 25.12 (360 T6GS Ultimate + Aurora Argon)
+name: Build ImmortalWrt 25.12 (360 T6GS PassWall + Cool Theme)
 
 on:
   workflow_dispatch:
     inputs:
-      proxy_suite:
-        description: '默认预装代理插件（单核心防 256MB 爆内存）'
+      theme_choice:
+        description: '默认固化炫酷主题（均带完整可视化定制面板，并保留 bootstrap 兜底）'
         required: true
-        default: 'nikki'
+        default: 'kucat'
         type: choice
         options:
-          - 'nikki'
-          - 'passwall'
-          - 'homeproxy'
-          - 'none'
-      prebake_nikki_assets:
-        description: '固化 Nikki 离线规则库(GeoX)与 Zashboard 面板（防启动死循环）'
+          - 'kucat'
+          - 'aurora'
+          - 'argon_v3'
+      custom_wallpaper_url:
+        description: '可选：自定义离线壁纸图片直链（留空则使用主题自带壁纸，刷机后也可随时上传）'
+        required: false
+        default: ''
+        type: string
+      passwall_cores:
+        description: 'PassWall 预装代理内核（256MB 推荐默认 xray，按节点协议按需加选）'
         required: true
-        default: 'true'
+        default: 'xray'
         type: choice
         options:
-          - 'true'
-          - 'false'
-      theme_preset:
-        description: '固化默认主题与炫酷配色预设（内置专属 1080P 离线极光壁纸）'
-        required: true
-        default: 'cyber_dark'
-        type: choice
-        options:
-          - 'cyber_dark'
-          - 'aurora_auto'
-          - 'clean_light'
-          - 'bootstrap'
+          - 'xray'
+          - 'xray_hysteria'
+          - 'xray_singbox'
       inject_full_kmods:
         description: '内置全套高频路由内核模块（解决商店装插件报内核限制）'
         required: true
@@ -68,21 +63,21 @@ on:
           - '128'
           - '64'
       ssh:
-        description: '开启 SSH 进入 menuconfig 微调'
+        description: '开启 SSH 进入 menuconfig 微调（默认关闭，直接一键出包）'
         required: true
-        default: 'true'
+        default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
+          - 'true'
       release:
         description: '编译完成后发布 GitHub Release'
         required: true
         default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
+          - 'true'
 
 env:
   TZ: Asia/Shanghai
@@ -105,6 +100,7 @@ jobs:
         LAN_IP: ${{ github.event.inputs.lan_ip }}
         WAN_HOSTNAME: ${{ github.event.inputs.wan_hostname }}
         WAN_TTL: ${{ github.event.inputs.wan_ttl }}
+        WALLPAPER_URL: ${{ github.event.inputs.custom_wallpaper_url }}
       run: |
         python3 -c '
         import ipaddress, re, sys
@@ -114,8 +110,11 @@ jobs:
         assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", host), "WAN 主机名仅支持字母、数字和连字符，且不能以连字符开头"
         ttl = int(sys.argv[3].strip())
         assert ttl in (64, 128), "WAN TTL 必须是 64 或 128"
-        print(f"参数校验通过: LAN={ip}/24, WAN_HOSTNAME={host}, WAN_TTL={ttl}")
-        ' "$LAN_IP" "$WAN_HOSTNAME" "$WAN_TTL"
+        wp = sys.argv[4].strip()
+        if wp:
+            assert wp.startswith(("http://", "https://")), "自定义壁纸链接必须以 http:// 或 https:// 开头"
+        print(f"参数校验通过: LAN={ip}/24, WAN_HOSTNAME={host}, WAN_TTL={ttl}, CUSTOM_WP={bool(wp)}")
+        ' "$LAN_IP" "$WAN_HOSTNAME" "$WAN_TTL" "$WALLPAPER_URL"
 
     - name: 检出 ImmortalWrt 25.12 仓库
       uses: actions/checkout@v4
@@ -123,35 +122,37 @@ jobs:
         ref: openwrt-25.12
         fetch-depth: 0
 
-    - name: 安装纯净编译依赖（含壁纸生成库 Pillow）
+    - name: 安装纯净编译依赖
       run: |
         sudo apt-get update
         sudo apt-get install -y \
           build-essential clang flex bison g++ gawk \
           gcc-multilib g++-multilib gettext git \
           libncurses-dev libssl-dev \
-          python3-setuptools python3-dev python3-pil \
+          python3-setuptools python3-dev \
           swig rsync unzip zlib1g-dev \
           file wget curl libelf-dev libtool-bin \
           python3-pyelftools xsltproc \
           protobuf-compiler golang-go zstd
         sudo apt-get clean
 
-    - name: 更新官方与代理 feeds 并集成最新 Argon v3 主题源码
+    - name: 更新官方与 PassWall 源并拉取所选 25.12 炫酷主题源码
       env:
-        THEME_PRESET: ${{ github.event.inputs.theme_preset }}
+        THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
       run: |
         git config --global http.postBuffer 524288000
         git config --global http.lowSpeedLimit 1000
         git config --global http.lowSpeedTime 60
 
         git checkout -- feeds.conf.default
-        rm -rf feeds package/feeds package/luci-theme-argon tmp
+        rm -rf \
+          feeds package/feeds tmp \
+          package/luci-theme-kucat package/luci-app-kucat-config \
+          package/luci-theme-aurora package/luci-app-aurora-config \
+          package/luci-theme-argon
 
         echo "src-git passwall_packages https://github.com/OpenWrt-Passwall/openwrt-passwall-packages.git" >> feeds.conf.default
         echo "src-git passwall https://github.com/OpenWrt-Passwall/openwrt-passwall.git" >> feeds.conf.default
-        echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git" >> feeds.conf.default
-        echo "src-git openclash https://github.com/vernesong/OpenClash.git" >> feeds.conf.default
 
         update_ok=0
         for attempt in 1 2 3; do
@@ -174,28 +175,49 @@ jobs:
           need_reindex=1
         fi
 
-        # 集成原生 25.12 ucode 版 Argon v3（先清旧源与冲突的旧版 argon-config）
-        if [ "$THEME_PRESET" != "bootstrap" ]; then
-          if [ -d "feeds/luci/themes/luci-theme-argon" ] || [ -d "feeds/luci/applications/luci-app-argon-config" ]; then
-            rm -rf feeds/luci/themes/luci-theme-argon feeds/luci/applications/luci-app-argon-config
-            need_reindex=1
-          fi
-
-          argon_ok=0
+        clone_pkg() {
+          repo="$1"
+          dest="$2"
+          ok=0
           for attempt in 1 2 3; do
-            echo ">>> [Argon v3] 第 ${attempt}/3 次拉取最新主线源码..."
-            if git clone --depth=1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon; then
-              argon_ok=1
+            echo ">>> [Clone] 第 ${attempt}/3 次拉取 ${dest} ..."
+            if git clone --depth=1 "$repo" "$dest"; then
+              ok=1
               break
             fi
-            rm -rf package/luci-theme-argon
+            rm -rf "$dest"
             sleep 5
           done
-          [ "$argon_ok" = "1" ] || { echo "错误：拉取 luci-theme-argon v3 失败！"; exit 1; }
+          [ "$ok" = "1" ] || { echo "错误：拉取 ${repo} 失败！"; exit 1; }
+          # 修正第三方 LuCI 插件可能使用的相对路径 ../../luci.mk
+          if [ -f "${dest}/Makefile" ]; then
+            sed -i 's#include ../../luci.mk#include $(TOPDIR)/feeds/luci/luci.mk#g' "${dest}/Makefile"
+          fi
+        }
 
-          # 移除旧版迁移兼容空包目录，防止误选产生冲突
-          rm -rf package/luci-theme-argon/compat
-        fi
+        case "$THEME_CHOICE" in
+          kucat)
+            for old in feeds/luci/themes/luci-theme-kucat feeds/luci/applications/luci-app-kucat-config; do
+              [ -d "$old" ] && rm -rf "$old" && need_reindex=1
+            done
+            clone_pkg "https://github.com/sirpdboy/luci-theme-kucat.git" "package/luci-theme-kucat"
+            clone_pkg "https://github.com/sirpdboy/luci-app-kucat-config.git" "package/luci-app-kucat-config"
+            ;;
+          aurora)
+            for old in feeds/luci/themes/luci-theme-aurora feeds/luci/applications/luci-app-aurora-config; do
+              [ -d "$old" ] && rm -rf "$old" && need_reindex=1
+            done
+            clone_pkg "https://github.com/eamonxg/luci-theme-aurora.git" "package/luci-theme-aurora"
+            clone_pkg "https://github.com/eamonxg/luci-app-aurora-config.git" "package/luci-app-aurora-config"
+            ;;
+          argon_v3)
+            for old in feeds/luci/themes/luci-theme-argon feeds/luci/applications/luci-app-argon-config; do
+              [ -d "$old" ] && rm -rf "$old" && need_reindex=1
+            done
+            clone_pkg "https://github.com/jerrykuku/luci-theme-argon.git" "package/luci-theme-argon"
+            rm -rf package/luci-theme-argon/compat
+            ;;
+        esac
 
         [ "$need_reindex" = "1" ] && ./scripts/feeds update -i
 
@@ -206,205 +228,59 @@ jobs:
 
         ./scripts/feeds install -a
         ./scripts/feeds install -a -f -p passwall_packages
+        ./scripts/feeds install -a -f -p passwall
 
-    - name: 定制并固化 Aurora 炫酷毛玻璃主题预设与 1080P 离线壁纸
+    - name: 固化可选自定义离线壁纸（若填写直链）
       env:
-        THEME_PRESET: ${{ github.event.inputs.theme_preset }}
+        THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
+        WALLPAPER_URL: ${{ github.event.inputs.custom_wallpaper_url }}
       run: |
-        rm -rf files/www/luci-static/argon/background
-        if [ "$THEME_PRESET" = "bootstrap" ] || [ ! -d "package/luci-theme-argon" ]; then
-          echo "已选择原版 bootstrap 主题，跳过 Argon 定制与离线壁纸生成。"
+        rm -rf \
+          files/www/luci-static/kucat/background \
+          files/www/luci-static/argon/background \
+          files/www/luci-static/aurora/background
+
+        WP_URL="$(echo "$WALLPAPER_URL" | tr -d '[:space:]')"
+        if [ -z "$WP_URL" ]; then
+          echo "未填写自定义壁纸直链，将保留所选主题的原生高质感壁纸资源。"
           exit 0
         fi
 
-        # 清空原包自带背景媒体文件（保留 README.md），确保仅加载专属离线壁纸
-        if [ -d "package/luci-theme-argon/htdocs/luci-static/argon/background" ]; then
-          find package/luci-theme-argon/htdocs/luci-static/argon/background -maxdepth 1 -type f ! -name 'README.md' -delete
-        fi
+        case "$THEME_CHOICE" in
+          kucat)    BG_DIR="files/www/luci-static/kucat/background" ;;
+          argon_v3) BG_DIR="files/www/luci-static/argon/background" ;;
+          aurora)   BG_DIR="files/www/luci-static/aurora/background" ;;
+        esac
 
-        mkdir -p files/www/luci-static/argon/background
+        mkdir -p "$BG_DIR"
+        rm -f /tmp/custom_wp.bin
+        curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 20 -o /tmp/custom_wp.bin "$WP_URL"
+        SZ=$(wc -c < /tmp/custom_wp.bin)
+        [ "$SZ" -ge 10240 ] || { echo "错误：下载的自定义壁纸过小 (${SZ} bytes)，请检查链接是否为图片直链！"; exit 1; }
 
-        # 1. 程序化生成 1920x1080 极光赛博深空高质感离线壁纸（约 50~90KB，秒速加载）
-        python3 - << 'PYEOF'
-        import math, os, random
-        from PIL import Image, ImageDraw, ImageFilter
+        MIME=$(file --brief --mime-type /tmp/custom_wp.bin)
+        case "$MIME" in
+          image/jpeg) EXT="jpg" ;;
+          image/png)  EXT="png" ;;
+          image/webp) EXT="webp" ;;
+          *) echo "错误：自定义壁纸不是有效的 JPG/PNG/WEBP 图片 (检测到 MIME: ${MIME})！"; exit 1 ;;
+        esac
 
-        preset = os.environ.get("THEME_PRESET", "cyber_dark")
-        sw, sh = 320, 180
-        W, H = 1920, 1080
+        cp /tmp/custom_wp.bin "${BG_DIR}/custom-wallpaper.${EXT}"
+        chmod 644 "${BG_DIR}/custom-wallpaper.${EXT}"
+        rm -f /tmp/custom_wp.bin
+        echo ">>> 自定义离线壁纸已固化到 ${BG_DIR}/custom-wallpaper.${EXT} (${SZ} bytes)"
 
-        if preset == "clean_light":
-            base_top = (15, 28, 62)
-            base_bot = (30, 58, 110)
-            glows = [
-                (0.22, 0.25, 0.42, (56, 189, 248), 0.72),
-                (0.78, 0.68, 0.46, (129, 140, 248), 0.68),
-                (0.55, 0.22, 0.34, (45, 212, 191), 0.48),
-            ]
-            grid_rgba = (224, 242, 254, 20)
-            arc_rgba = (125, 211, 252, 46)
-        elif preset == "aurora_auto":
-            base_top = (8, 13, 30)
-            base_bot = (17, 24, 52)
-            glows = [
-                (0.20, 0.30, 0.40, (59, 130, 246), 0.72),
-                (0.76, 0.70, 0.44, (139, 92, 246), 0.76),
-                (0.62, 0.24, 0.32, (16, 185, 129), 0.46),
-            ]
-            grid_rgba = (191, 219, 254, 18)
-            arc_rgba = (147, 197, 253, 42)
-        else:  # cyber_dark
-            base_top = (5, 8, 20)
-            base_bot = (11, 17, 36)
-            glows = [
-                (0.22, 0.28, 0.42, (6, 182, 212), 0.78),
-                (0.78, 0.72, 0.45, (124, 58, 237), 0.80),
-                (0.58, 0.24, 0.32, (14, 165, 233), 0.48),
-                (0.32, 0.80, 0.30, (16, 185, 129), 0.35),
-            ]
-            grid_rgba = (103, 232, 249, 18)
-            arc_rgba = (34, 211, 238, 44)
-
-        small = Image.new("RGB", (sw, sh))
-        px = small.load()
-        for y in range(sh):
-            ny = y / float(sh - 1)
-            for x in range(sw):
-                nx = x / float(sw - 1)
-                t = 0.55 * ny + 0.45 * nx
-                r = base_top[0] + (base_bot[0] - base_top[0]) * t
-                g = base_top[1] + (base_bot[1] - base_top[1]) * t
-                b = base_top[2] + (base_bot[2] - base_top[2]) * t
-                for gx, gy, rad, col, strength in glows:
-                    dx = (nx - gx) * 1.45
-                    dy = ny - gy
-                    d2 = (dx * dx + dy * dy) / (rad * rad)
-                    if d2 < 4.5:
-                        w = math.exp(-d2 * 1.65) * strength
-                        r += col[0] * w
-                        g += col[1] * w
-                        b += col[2] * w
-                px[x, y] = (
-                    min(255, int(r)),
-                    min(255, int(g)),
-                    min(255, int(b)),
-                )
-
-        img = small.resize((W, H), Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(radius=16)).convert("RGBA")
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-
-        # 细微科技透视网格
-        step = 72
-        for x in range(0, W, step):
-            draw.line([(x, 0), (x, H)], fill=grid_rgba, width=1)
-        for y in range(0, H, step):
-            draw.line([(0, y), (W, y)], fill=grid_rgba, width=1)
-
-        # 极简几何轨道弧线
-        cx, cy = int(W * 0.68), int(H * 0.46)
-        for rad, w in [(240, 2), (380, 1), (540, 1), (720, 1)]:
-            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=arc_rgba, width=w)
-
-        # 确定性微星光点缀
-        rng = random.Random(25120360)
-        for _ in range(110):
-            sx = rng.randint(20, W - 20)
-            sy = rng.randint(20, H - 20)
-            sr = rng.choice([1, 1, 2])
-            sa = rng.randint(35, 115)
-            draw.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=(224, 247, 255, sa))
-
-        final = Image.alpha_composite(img, overlay).convert("RGB")
-        out_dir = "files/www/luci-static/argon/background"
-        webp_path = os.path.join(out_dir, "aurora-cyber.webp")
-        try:
-            final.save(webp_path, format="WEBP", quality=90, method=6)
-            out_path = webp_path
-        except Exception:
-            out_path = os.path.join(out_dir, "aurora-cyber.png")
-            final.save(out_path, format="PNG", optimize=True)
-
-        size_kb = os.path.getsize(out_path) / 1024.0
-        assert size_kb > 8, f"生成的壁纸异常过小: {size_kb:.1f} KB"
-        print(f">>> 专属离线壁纸生成成功: {out_path} ({size_kb:.1f} KB)")
-        PYEOF
-
-        # 2. 按上游实际存在的 UCI 字段安全写入配色与毛玻璃参数（杜绝盲写废弃字段引发异常）
-        python3 - << 'PYEOF'
-        import os, re, glob
-
-        preset = os.environ.get("THEME_PRESET", "cyber_dark")
-        candidates = glob.glob("package/luci-theme-argon/root/etc/config/argon")
-        if not candidates:
-            print("提示：未找到 package/luci-theme-argon/root/etc/config/argon，将使用主题内置默认配置。")
-            raise SystemExit(0)
-
-        cfg_path = candidates[0]
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            text = f.read()
-
-        if preset == "clean_light":
-            updates = {
-                "online_wallpaper": "none",
-                "bing_background": "0",
-                "mode": "light",
-                "primary": "#2563eb",
-                "dark_primary": "#06b6d4",
-                "blur": "12",
-                "blur_dark": "14",
-                "transparency": "0.5",
-                "transparency_dark": "0.5",
-            }
-        elif preset == "aurora_auto":
-            updates = {
-                "online_wallpaper": "none",
-                "bing_background": "0",
-                "mode": "normal",
-                "primary": "#3b82f6",
-                "dark_primary": "#6366f1",
-                "blur": "12",
-                "blur_dark": "14",
-                "transparency": "0.45",
-                "transparency_dark": "0.48",
-            }
-        else:  # cyber_dark
-            updates = {
-                "online_wallpaper": "none",
-                "bing_background": "0",
-                "mode": "dark",
-                "primary": "#0ea5e9",
-                "dark_primary": "#06b6d4",
-                "blur": "14",
-                "blur_dark": "16",
-                "transparency": "0.45",
-                "transparency_dark": "0.46",
-            }
-
-        applied = []
-        for key, val in updates.items():
-            pattern = re.compile(rf"^(\s*option\s+{re.escape(key)}\s+)(['\"]?)[^'\"\n]*\2(\s*)$", re.MULTILINE)
-            if pattern.search(text):
-                text = pattern.sub(rf"\g<1>'{val}'\g<3>", text, count=1)
-                applied.append(f"{key}={val}")
-
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            f.write(text)
-
-        print(f">>> 已按 {preset} 预设更新 Argon UCI 配置: {', '.join(applied)}")
-        print(text)
-        PYEOF
-
-    - name: 注入 360 T6GS 性能调优、主题锁定、IPv6 DNS 隔离与软件源修复脚本
+    - name: 注入 360 T6GS 性能调优、默认主题锁定、IPv6 DNS 隔离与软件源修复脚本
       env:
         LAN_IP: ${{ github.event.inputs.lan_ip }}
         APK_MIRROR: ${{ github.event.inputs.apk_mirror }}
         WAN_HOSTNAME: ${{ github.event.inputs.wan_hostname }}
         WAN_TTL: ${{ github.event.inputs.wan_ttl }}
-        PREBAKE_NIKKI: ${{ github.event.inputs.prebake_nikki_assets }}
-        THEME_PRESET: ${{ github.event.inputs.theme_preset }}
+        THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
       run: |
         rm -rf \
+          files/etc/nikki \
           files/etc/uci-defaults/99-t6gs-optimize \
           files/etc/uci-defaults/99-zzz-t6gs-optimize \
           files/etc/uci-defaults/zzz-99-t6gs-optimize \
@@ -412,13 +288,12 @@ jobs:
           files/etc/nftables.d/99-ttl-mask.nft
         mkdir -p files/etc/uci-defaults files/etc/sysctl.d
 
-        printf '#!/bin/sh\nLAN_IP="%s"\nAPK_MIRROR="%s"\nWAN_HOSTNAME="%s"\nWAN_TTL="%s"\nPREBAKE_NIKKI="%s"\nTHEME_PRESET="%s"\n' \
+        printf '#!/bin/sh\nLAN_IP="%s"\nAPK_MIRROR="%s"\nWAN_HOSTNAME="%s"\nWAN_TTL="%s"\nTHEME_CHOICE="%s"\n' \
           "$(echo "$LAN_IP" | tr -d '[:space:]')" \
           "$APK_MIRROR" \
           "$(echo "$WAN_HOSTNAME" | tr -d '[:space:]')" \
           "$WAN_TTL" \
-          "$PREBAKE_NIKKI" \
-          "$THEME_PRESET" > files/etc/uci-defaults/zzz-99-t6gs-optimize
+          "$THEME_CHOICE" > files/etc/uci-defaults/zzz-99-t6gs-optimize
 
         cat << 'EOF' >> files/etc/uci-defaults/zzz-99-t6gs-optimize
 
@@ -451,10 +326,17 @@ jobs:
           /etc/init.d/miniupnpd stop >/dev/null 2>&1 || true
         fi
 
-        # 3. 锁定定制 Argon v3 为系统默认主题（保留 bootstrap 作为安全兜底）
-        if [ "$THEME_PRESET" != "bootstrap" ] && [ -d /www/luci-static/argon ]; then
-          uci set luci.themes.Argon='/luci-static/argon'
-          uci set luci.main.mediaurlbase='/luci-static/argon'
+        # 3. 锁定所选炫酷主题为系统默认（避免重复注册，保留 bootstrap 兜底）
+        case "$THEME_CHOICE" in
+          kucat)    THEME_DIR="kucat";  THEME_KEY="KuCat" ;;
+          aurora)   THEME_DIR="aurora"; THEME_KEY="Aurora" ;;
+          argon_v3) THEME_DIR="argon";  THEME_KEY="Argon" ;;
+          *)        THEME_DIR="";       THEME_KEY="" ;;
+        esac
+        if [ -n "$THEME_DIR" ] && [ -d "/www/luci-static/${THEME_DIR}" ]; then
+          uci show luci.themes 2>/dev/null | grep -q "/luci-static/${THEME_DIR}" || \
+            uci set "luci.themes.${THEME_KEY}=/luci-static/${THEME_DIR}"
+          uci set "luci.main.mediaurlbase=/luci-static/${THEME_DIR}"
           uci commit luci
         fi
 
@@ -470,7 +352,7 @@ jobs:
         printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != icmpv6 ip6 hoplimit set %s\n}\n' \
           "$WAN_MATCH" "$WAN_TTL" "$WAN_MATCH" "$WAN_TTL" > /etc/nftables.d/99-ttl-mask.nft
 
-        # 5. 防火墙：开启 FullCone NAT；关闭软硬件流卸载，确保透明代理分流不漏流
+        # 5. 防火墙：开启 FullCone NAT；关闭软硬件流卸载，确保 PassWall 透明代理不漏流
         if uci -q get firewall.@defaults[0] >/dev/null; then
           uci set firewall.@defaults[0].flow_offloading=0
           uci set firewall.@defaults[0].flow_offloading_hw=0
@@ -497,16 +379,11 @@ jobs:
           uci commit wireless
         fi
 
-        # 8. Nikki 256MB 低内存与离线防死循环配置固化（仅当固件包含 Nikki 时生效）
-        if [ -f /etc/config/nikki ] && uci -q get nikki.mixin >/dev/null; then
-          uci set nikki.mixin.geodata_loader='memconservative'
-          if [ "$PREBAKE_NIKKI" = "true" ] && [ -f /etc/nikki/run/ui/zashboard/index.html ]; then
-            uci set nikki.mixin.geox_auto_update='0'
-            uci set nikki.mixin.ui_path='ui'
-            uci set nikki.mixin.ui_name='zashboard'
-            uci set nikki.mixin.ui_url='https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip'
-          fi
-          uci commit nikki
+        # 8. 确认 PassWall 规则目录指向离线预置路径 /usr/share/v2ray/
+        if [ -f /etc/config/passwall ] && uci -q get passwall.@global_rules[0] >/dev/null; then
+          [ -z "$(uci -q get passwall.@global_rules[0].v2ray_location_asset)" ] && \
+            uci set passwall.@global_rules[0].v2ray_location_asset='/usr/share/v2ray/'
+          uci commit passwall
         fi
 
         # 9. 彻底修复自编译 25.12 官方源更新 404 报错（剔除第三方编译源与本地 vermagic kmods 源）
@@ -558,11 +435,11 @@ jobs:
         vm.min_free_kbytes=8192
         EOF
 
-    - name: 校验 360 T6GS 并生成配置（含全套高频内核模块、主题、移除 UPnP）
+    - name: 校验 360 T6GS 并生成配置（PassWall 离线全套 + 炫酷主题 + 全套高频内核模块）
       env:
-        PROXY_SUITE: ${{ github.event.inputs.proxy_suite }}
+        THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
+        PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
-        THEME_PRESET: ${{ github.event.inputs.theme_preset }}
       run: |
         rm -rf tmp
 
@@ -619,7 +496,7 @@ jobs:
           'CONFIG_PACKAGE_kmod-zram=y' > /tmp/t6gs-kmods.conf
 
         if [ -f "config/.config" ]; then
-          echo "检测到仓库存在 config/.config，优先加载自定义配置"
+          echo "提示：检测到仓库存在 config/.config，将优先加载自定义配置（如需全新 PassWall 配置请先删除仓库里的 config/.config）"
           cp config/.config .config
         else
           printf '%s\n' \
@@ -645,26 +522,52 @@ jobs:
             'CONFIG_PACKAGE_luci-app-irqbalance=y' \
             'CONFIG_PACKAGE_luci-app-ttyd=y' \
             'CONFIG_PACKAGE_htop=y' \
-            'CONFIG_PACKAGE_ethtool=y' > .config
+            'CONFIG_PACKAGE_ethtool=y' \
+            'CONFIG_PACKAGE_luci-app-passwall=y' \
+            'CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y' \
+            'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ChinaDNS_NG=y' \
+            'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=y' \
+            'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata=y' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Libev_Client is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Libev_Server is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Trojan_Plus is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_tuic_client is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin is not set' \
+            'CONFIG_PACKAGE_xray-core=y' \
+            'CONFIG_PACKAGE_chinadns-ng=y' \
+            'CONFIG_PACKAGE_geoview=y' \
+            'CONFIG_PACKAGE_v2ray-geoip=y' \
+            'CONFIG_PACKAGE_v2ray-geosite=y' \
+            'CONFIG_PACKAGE_tcping=y' \
+            'CONFIG_PACKAGE_dns2socks=y' \
+            'CONFIG_PACKAGE_microsocks=y' > .config
 
-          case "$PROXY_SUITE" in
-            nikki)
+          case "$PASSWALL_CORES" in
+            xray)
               printf '%s\n' \
-                'CONFIG_PACKAGE_luci-app-nikki=y' \
-                'CONFIG_PACKAGE_nikki=y' \
-                'CONFIG_PACKAGE_mihomo-meta=y' \
-                '# CONFIG_PACKAGE_mihomo-alpha is not set' >> .config
+                '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria is not set' \
+                '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox is not set' >> .config
               ;;
-            passwall)
+            xray_hysteria)
               printf '%s\n' \
-                'CONFIG_PACKAGE_luci-app-passwall=y' \
-                'CONFIG_PACKAGE_xray-core=y' >> .config
+                'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=y' \
+                'CONFIG_PACKAGE_hysteria=y' \
+                '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox is not set' >> .config
               ;;
-            homeproxy)
-              echo 'CONFIG_PACKAGE_luci-app-homeproxy=y' >> .config
-              ;;
-            none)
-              echo "不预装代理前端，保留完整 fw4 透明代理底层依赖"
+            xray_singbox)
+              printf '%s\n' \
+                'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y' \
+                'CONFIG_PACKAGE_sing-box=y' \
+                '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria is not set' >> .config
               ;;
           esac
         fi
@@ -673,12 +576,27 @@ jobs:
           cat /tmp/t6gs-kmods.conf >> .config
         fi
 
-        if [ "$THEME_PRESET" != "bootstrap" ]; then
-          printf '%s\n' \
-            'CONFIG_PACKAGE_luci-theme-argon=y' \
-            'CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y' \
-            '# CONFIG_PACKAGE_luci-app-argon-config is not set' >> .config
-        fi
+        case "$THEME_CHOICE" in
+          kucat)
+            printf '%s\n' \
+              'CONFIG_PACKAGE_wget-ssl=y' \
+              'CONFIG_PACKAGE_luci-theme-kucat=y' \
+              'CONFIG_PACKAGE_luci-app-kucat-config=y' \
+              'CONFIG_PACKAGE_luci-i18n-kucat-config-zh-cn=y' >> .config
+            ;;
+          aurora)
+            printf '%s\n' \
+              'CONFIG_PACKAGE_luci-theme-aurora=y' \
+              'CONFIG_PACKAGE_luci-app-aurora-config=y' \
+              'CONFIG_PACKAGE_luci-i18n-aurora-config-zh-cn=y' >> .config
+            ;;
+          argon_v3)
+            printf '%s\n' \
+              'CONFIG_PACKAGE_luci-theme-argon=y' \
+              'CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y' \
+              '# CONFIG_PACKAGE_luci-app-argon-config is not set' >> .config
+            ;;
+        esac
 
         make defconfig
         grep -q "DEVICE_qihoo_360t6gs" tmp/.targetinfo || { echo "错误：未检测到 360t6gs，请检查 mt7621.mk！"; exit 1; }
@@ -692,11 +610,11 @@ jobs:
 
     - name: 强校验配置、化解冲突并下载源码包
       env:
-        PROXY_SUITE: ${{ github.event.inputs.proxy_suite }}
+        THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
+        PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
-        THEME_PRESET: ${{ github.event.inputs.theme_preset }}
       run: |
-        # 自动化解 dnsmasq 冲突、移除 UPnP 残留、禁止旧版 luci-app-argon-config 与 Argon v3 冲突
+        # 自动化解 dnsmasq 冲突、清除 UPnP 残留、禁止旧版 argon-config 与 Argon v3 冲突
         if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config && grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config; then
           echo "检测到 dnsmasq 与 dnsmasq-full 同时勾选，自动关闭基础版 dnsmasq"
           sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config
@@ -710,55 +628,60 @@ jobs:
           -e 's/^CONFIG_PACKAGE_luci-app-argon-config=y$/# CONFIG_PACKAGE_luci-app-argon-config is not set/' \
           .config
 
-        # 若选中 Nikki 但未指定内核，自动补齐 mihomo-meta（或兼容旧名 mihomo）；若双核同选则保留稳定版
-        if grep -qx "CONFIG_PACKAGE_luci-app-nikki=y" .config; then
-          if grep -qx "CONFIG_PACKAGE_mihomo-meta=y" .config && grep -qx "CONFIG_PACKAGE_mihomo-alpha=y" .config; then
-            echo "检测到 mihomo-meta 与 mihomo-alpha 同时勾选，自动保留稳定版 mihomo-meta"
-            sed -i 's/^CONFIG_PACKAGE_mihomo-alpha=y$/# CONFIG_PACKAGE_mihomo-alpha is not set/' .config
-          elif ! grep -qE '^CONFIG_PACKAGE_(mihomo|mihomo-meta|mihomo-alpha)=y$' .config; then
-            if grep -q "^Package: mihomo-meta$" tmp/.packageinfo 2>/dev/null; then
-              echo "检测到已勾选 Nikki 但未指定内核，自动补齐 mihomo-meta"
-              echo 'CONFIG_PACKAGE_mihomo-meta=y' >> .config
-            else
-              echo "检测到已勾选 Nikki 但未指定内核，自动补齐 mihomo"
-              echo 'CONFIG_PACKAGE_mihomo=y' >> .config
-            fi
-          fi
-        fi
-
         make defconfig
 
+        # 基础与安全红线强校验
         grep -qx "CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs=y" .config || { echo "错误：.config 未选中 360t6gs，已中止！"; exit 1; }
         ! grep -qx "CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "错误：检测到开启了多设备编译，已中止！"; exit 1; }
         grep -qx "CONFIG_PACKAGE_luci=y" .config || { echo "错误：未勾选 luci，已中止！"; exit 1; }
+        grep -qx "CONFIG_PACKAGE_luci-theme-bootstrap=y" .config || { echo "错误：未勾选兜底 bootstrap 主题，已中止！"; exit 1; }
         grep -qx "CONFIG_PACKAGE_uhttpd=y" .config || { echo "错误：未勾选 uhttpd（Web 后台将无法访问），已中止！"; exit 1; }
-        if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config && grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config; then
-          echo "错误：dnsmasq 与 dnsmasq-full 存在冲突，已中止！"
-          exit 1
-        fi
+        grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config || { echo "错误：未启用 dnsmasq-full，PassWall 分流将受限，已中止！"; exit 1; }
+        ! grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config || { echo "错误：dnsmasq 与 dnsmasq-full 存在冲突，已中止！"; exit 1; }
         ! grep -qE '^CONFIG_PACKAGE_(luci-app-upnp|miniupnpd(-nftables|-iptables)?)=y$' .config || {
           echo "错误：检测到 UPnP 仍处于启用状态，已中止！"
           exit 1
         }
-        if [ "$THEME_PRESET" != "bootstrap" ]; then
-          grep -qx "CONFIG_PACKAGE_luci-theme-argon=y" .config || { echo "错误：定制 Argon v3 主题未成功选中，已中止！"; exit 1; }
+
+        # 所选炫酷主题及其配置面板强校验
+        case "$THEME_CHOICE" in
+          kucat)
+            grep -qx "CONFIG_PACKAGE_luci-theme-kucat=y" .config || { echo "错误：luci-theme-kucat 未生效，已中止！"; exit 1; }
+            grep -qx "CONFIG_PACKAGE_luci-app-kucat-config=y" .config || { echo "错误：luci-app-kucat-config 未生效，已中止！"; exit 1; }
+            ;;
+          aurora)
+            grep -qx "CONFIG_PACKAGE_luci-theme-aurora=y" .config || { echo "错误：luci-theme-aurora 未生效，已中止！"; exit 1; }
+            grep -qx "CONFIG_PACKAGE_luci-app-aurora-config=y" .config || { echo "错误：luci-app-aurora-config 未生效，已中止！"; exit 1; }
+            ;;
+          argon_v3)
+            grep -qx "CONFIG_PACKAGE_luci-theme-argon=y" .config || { echo "错误：luci-theme-argon 未生效，已中止！"; exit 1; }
+            ;;
+        esac
+
+        # PassWall 核心与离线规则库强校验（未使用外部自定义 config/.config 时）
+        if [ ! -f "config/.config" ]; then
+          for pw_req in \
+            CONFIG_PACKAGE_luci-app-passwall=y \
+            CONFIG_PACKAGE_xray-core=y \
+            CONFIG_PACKAGE_chinadns-ng=y \
+            CONFIG_PACKAGE_geoview=y \
+            CONFIG_PACKAGE_v2ray-geoip=y \
+            CONFIG_PACKAGE_v2ray-geosite=y \
+            CONFIG_PACKAGE_tcping=y; do
+            grep -qx "$pw_req" .config || { echo "错误：PassWall 必要组件 ${pw_req} 未生效，已中止！"; exit 1; }
+          done
+
+          if [ "$PASSWALL_CORES" = "xray_hysteria" ]; then
+            grep -qx "CONFIG_PACKAGE_hysteria=y" .config || { echo "错误：未启用 hysteria 内核，已中止！"; exit 1; }
+          elif [ "$PASSWALL_CORES" = "xray_singbox" ]; then
+            grep -qx "CONFIG_PACKAGE_sing-box=y" .config || { echo "错误：未启用 sing-box 内核，已中止！"; exit 1; }
+          fi
+
+          echo ">>> PassWall 离线全套组件校验通过："
+          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|dns2socks|microsocks)=y$' .config | sort
         fi
 
-        if [ ! -f "config/.config" ] && [ "$PROXY_SUITE" != "none" ]; then
-          grep -qx "CONFIG_PACKAGE_luci-app-${PROXY_SUITE}=y" .config || {
-            echo "错误：所选代理插件 luci-app-${PROXY_SUITE} 未能成功启用，请检查依赖！"
-            exit 1
-          }
-        fi
-
-        if grep -qx "CONFIG_PACKAGE_luci-app-nikki=y" .config; then
-          grep -qE '^CONFIG_PACKAGE_(mihomo|mihomo-meta|mihomo-alpha)=y$' .config || {
-            echo "错误：已选中 Nikki 但未编译 mihomo 内核（mihomo / mihomo-meta / mihomo-alpha），已中止！"
-            exit 1
-          }
-          echo ">>> Nikki 内核校验通过：$(grep -E '^CONFIG_PACKAGE_(mihomo|mihomo-meta|mihomo-alpha)=y$' .config | tr '\n' ' ')"
-        fi
-
+        # 核验关键内核模块已生效
         if [ "$INJECT_FULL_KMODS" = "true" ]; then
           for req in \
             CONFIG_PACKAGE_kmod-nft-core=y \
@@ -772,12 +695,6 @@ jobs:
             grep -qx "$req" .config || { echo "错误：核心内核模块 ${req} 未生效，已中止！"; exit 1; }
           done
 
-          echo ">>> 检查预选内核模块生效状态："
-          while IFS= read -r kmod_line; do
-            if ! grep -qx "$kmod_line" .config; then
-              echo "提示：模块未被 defconfig 选中（可能已在当前版本合并或更名）：${kmod_line}"
-            fi
-          done < /tmp/t6gs-kmods.conf
           echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config)"
         fi
 
@@ -785,59 +702,14 @@ jobs:
         find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
         make download -j$(nproc) || make download -j1 V=s
 
-    - name: 固化 Nikki 离线 GeoX 规则库与 Zashboard 面板
-      env:
-        PREBAKE_NIKKI: ${{ github.event.inputs.prebake_nikki_assets }}
-      run: |
-        rm -rf files/etc/nikki
-        if [ "$PREBAKE_NIKKI" != "true" ] || ! grep -qx "CONFIG_PACKAGE_luci-app-nikki=y" .config; then
-          echo "未启用 Nikki 或已关闭离线资源预置，跳过 GeoX 与面板固化。"
-          exit 0
-        fi
-
-        NIKKI_RUN="files/etc/nikki/run"
-        mkdir -p "${NIKKI_RUN}/ui/zashboard"
-
-        dl_verify() {
-          url="$1"
-          dest="$2"
-          min_bytes="$3"
-          echo ">>> 下载 $(basename "$dest") ..."
-          curl -fsSL --retry 4 --retry-delay 5 --connect-timeout 20 -o "$dest" "$url"
-          sz=$(wc -c < "$dest")
-          [ "$sz" -ge "$min_bytes" ] || { echo "错误：${dest} 文件过小 (${sz} bytes)，疑似下载异常！"; exit 1; }
-        }
-
-        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb" "${NIKKI_RUN}/geoip.metadb" 102400
-        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat" "${NIKKI_RUN}/GeoSite.dat" 102400
-        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat" "${NIKKI_RUN}/GeoIP.dat" 102400
-        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb" "${NIKKI_RUN}/ASN.mmdb" 102400
-
-        rm -rf /tmp/zashboard.zip /tmp/zashboard_dl
-        dl_verify "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip" "/tmp/zashboard.zip" 51200
-        mkdir -p /tmp/zashboard_dl
-        unzip -q /tmp/zashboard.zip -d /tmp/zashboard_dl
-        INDEX_FILE=$(find /tmp/zashboard_dl -type f -name 'index.html' | head -n 1)
-        [ -s "$INDEX_FILE" ] || { echo "错误：未在 Zashboard 压缩包中找到 index.html！"; exit 1; }
-        cp -a "$(dirname "$INDEX_FILE")/." "${NIKKI_RUN}/ui/zashboard/"
-        rm -rf /tmp/zashboard.zip /tmp/zashboard_dl
-
-        [ -s "${NIKKI_RUN}/ui/zashboard/index.html" ] || { echo "错误：Zashboard 面板落地校验失败！"; exit 1; }
-        chmod -R a+rX files/etc/nikki
-
-        echo ">>> Nikki 离线资产固化完成："
-        ls -lh "${NIKKI_RUN}"
-        du -sh "${NIKKI_RUN}"
-
     - name: 纯净全量编译固件
       run: |
         make -j$(nproc) || make -j1 V=s
 
     - name: 整理输出与固件体检
       env:
-        PROXY_SUITE: ${{ github.event.inputs.proxy_suite }}
-        PREBAKE_NIKKI: ${{ github.event.inputs.prebake_nikki_assets }}
-        THEME_PRESET: ${{ github.event.inputs.theme_preset }}
+        THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
+        PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
         APK_MIRROR: ${{ github.event.inputs.apk_mirror }}
         LAN_IP: ${{ github.event.inputs.lan_ip }}
@@ -857,14 +729,12 @@ jobs:
           (cd output && grep "360t6gs" sha256sums | sha256sum -c -)
         fi
 
-        NIKKI_CORE=$(grep -E '^CONFIG_PACKAGE_(mihomo|mihomo-meta|mihomo-alpha)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
-        NIKKI_BAKED="No"
-        [ -s "files/etc/nikki/run/ui/zashboard/index.html" ] && NIKKI_BAKED="Yes (GeoX x4 + Zashboard UI)"
-
-        THEME_INFO="Bootstrap (Stock)"
-        if [ "$THEME_PRESET" != "bootstrap" ]; then
-          THEME_INFO="Argon v3 (${THEME_PRESET} + Offline 1080P Aurora Wallpaper)"
-        fi
+        PW_CORES=$(grep -E '^CONFIG_PACKAGE_(xray-core|hysteria|sing-box)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
+        case "$THEME_CHOICE" in
+          kucat)    THEME_LABEL="KuCat v3.3 + luci-app-kucat-config" ;;
+          aurora)   THEME_LABEL="Aurora v1.4 + luci-app-aurora-config" ;;
+          argon_v3) THEME_LABEL="Argon v3.2 (Built-in Argon Config)" ;;
+        esac
 
         {
           echo "Build Time: $(date '+%Y-%m-%d %H:%M:%S %Z')"
@@ -872,9 +742,8 @@ jobs:
           echo "Branch: openwrt-25.12"
           echo "Device: Qihoo 360 T6GS (ramips/mt7621)"
           echo "Default LAN IP: ${LAN_IP}/24"
-          echo "Default Theme: ${THEME_INFO}"
-          echo "Default Proxy Suite: ${PROXY_SUITE}${NIKKI_CORE:+ (Core: ${NIKKI_CORE})}"
-          echo "Nikki Offline Assets: ${NIKKI_BAKED}"
+          echo "Default Theme: ${THEME_LABEL} (Fallback: bootstrap)"
+          echo "Proxy Suite: PassWall (Cores: ${PW_CORES:-custom} | GeoIP + GeoSite + Geoview + ChinaDNS-NG)"
           echo "Full Kmods Built-in: ${INJECT_FULL_KMODS} (Total: $(wc -l < output/installed-kmods.txt))"
           echo "APK Mirror Policy: ${APK_MIRROR}"
           echo "Privacy Hardening: UPnP=Removed | WAN6=Enabled(NoPeerDNS) | WAN_Hostname=${WAN_HOSTNAME} | WAN_TTL=${WAN_TTL}"
@@ -888,15 +757,15 @@ jobs:
     - name: 上传 Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: immortalwrt-25.12-360t6gs-${{ github.run_number }}
+        name: immortalwrt-25.12-360t6gs-pw-${{ github.event.inputs.theme_choice }}-${{ github.run_number }}
         path: output/
 
     - name: 发布 Release
       if: github.event.inputs.release == 'true' && success()
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: immortalwrt-25.12-360t6gs-b${{ github.run_number }}
-        name: ImmortalWrt 25.12 for 360 T6GS (Build ${{ github.run_number }})
+        tag_name: immortalwrt-25.12-360t6gs-pw-b${{ github.run_number }}
+        name: ImmortalWrt 25.12 PassWall + ${{ github.event.inputs.theme_choice }} for 360 T6GS (Build ${{ github.run_number }})
         body_path: output/BUILD_INFO.txt
         files: output/*
       env:
