@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 (360 T6GS Full-Kmod)
+name: Build ImmortalWrt 25.12 (360 T6GS Ultimate + Nikki Offline)
 
 on:
   workflow_dispatch:
@@ -13,6 +13,14 @@ on:
           - 'passwall'
           - 'homeproxy'
           - 'none'
+      prebake_nikki_assets:
+        description: '固化 Nikki 离线规则库(GeoX)与 Zashboard 面板（防国内启动拉取死循环）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
       inject_full_kmods:
         description: '内置全套高频路由内核模块（解决商店装插件报内核限制）'
         required: true
@@ -36,6 +44,19 @@ on:
         required: true
         default: '192.168.1.1'
         type: string
+      wan_hostname:
+        description: '伪装上报给上级/校园网的 WAN DHCP 主机名'
+        required: true
+        default: 'DESKTOP-7K9M2P'
+        type: string
+      wan_ttl:
+        description: 'WAN 出站固定 TTL/HopLimit（128 匹配 Windows，64 匹配 Linux/Mac）'
+        required: true
+        default: '128'
+        type: choice
+        options:
+          - '128'
+          - '64'
       ssh:
         description: '开启 SSH 进入 menuconfig 微调'
         required: true
@@ -72,13 +93,19 @@ jobs:
     - name: 校验输入参数
       env:
         LAN_IP: ${{ github.event.inputs.lan_ip }}
+        WAN_HOSTNAME: ${{ github.event.inputs.wan_hostname }}
+        WAN_TTL: ${{ github.event.inputs.wan_ttl }}
       run: |
         python3 -c '
-        import ipaddress, sys
+        import ipaddress, re, sys
         ip = ipaddress.IPv4Address(sys.argv[1].strip())
         assert ip.is_private and not ip.is_loopback and ip.packed[3] not in (0, 255), "必须是合法的私有内网主机 IPv4 地址"
-        print(f"管理 IP 校验通过: {ip}/24")
-        ' "$LAN_IP"
+        host = sys.argv[2].strip()
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", host), "WAN 主机名仅支持字母、数字和连字符，且不能以连字符开头"
+        ttl = int(sys.argv[3].strip())
+        assert ttl in (64, 128), "WAN TTL 必须是 64 或 128"
+        print(f"参数校验通过: LAN={ip}/24, WAN_HOSTNAME={host}, WAN_TTL={ttl}")
+        ' "$LAN_IP" "$WAN_HOSTNAME" "$WAN_TTL"
 
     - name: 检出 ImmortalWrt 25.12 仓库
       uses: actions/checkout@v4
@@ -95,7 +122,7 @@ jobs:
           libncurses-dev libssl-dev \
           python3-setuptools python3-dev \
           swig rsync unzip zlib1g-dev \
-          file wget libelf-dev libtool-bin \
+          file wget curl libelf-dev libtool-bin \
           python3-pyelftools xsltproc \
           protobuf-compiler golang-go zstd
         sudo apt-get clean
@@ -141,21 +168,28 @@ jobs:
         ./scripts/feeds install -a
         ./scripts/feeds install -a -f -p passwall_packages
 
-    - name: 注入 360 T6GS 性能调优与软件源防报错脚本
+    - name: 注入 360 T6GS 性能调优、IPv6 DNS 隔离、Nikki 离线参数与软件源修复脚本
       env:
         LAN_IP: ${{ github.event.inputs.lan_ip }}
         APK_MIRROR: ${{ github.event.inputs.apk_mirror }}
+        WAN_HOSTNAME: ${{ github.event.inputs.wan_hostname }}
+        WAN_TTL: ${{ github.event.inputs.wan_ttl }}
+        PREBAKE_NIKKI: ${{ github.event.inputs.prebake_nikki_assets }}
       run: |
         rm -rf \
           files/etc/uci-defaults/99-t6gs-optimize \
           files/etc/uci-defaults/99-zzz-t6gs-optimize \
           files/etc/uci-defaults/zzz-99-t6gs-optimize \
-          files/etc/sysctl.d/99-t6gs-optimize.conf
+          files/etc/sysctl.d/99-t6gs-optimize.conf \
+          files/etc/nftables.d/99-ttl-mask.nft
         mkdir -p files/etc/uci-defaults files/etc/sysctl.d
 
-        printf '#!/bin/sh\nLAN_IP="%s"\nAPK_MIRROR="%s"\n' \
+        printf '#!/bin/sh\nLAN_IP="%s"\nAPK_MIRROR="%s"\nWAN_HOSTNAME="%s"\nWAN_TTL="%s"\nPREBAKE_NIKKI="%s"\n' \
           "$(echo "$LAN_IP" | tr -d '[:space:]')" \
-          "$APK_MIRROR" > files/etc/uci-defaults/zzz-99-t6gs-optimize
+          "$APK_MIRROR" \
+          "$(echo "$WAN_HOSTNAME" | tr -d '[:space:]')" \
+          "$WAN_TTL" \
+          "$PREBAKE_NIKKI" > files/etc/uci-defaults/zzz-99-t6gs-optimize
 
         cat << 'EOF' >> files/etc/uci-defaults/zzz-99-t6gs-optimize
 
@@ -164,10 +198,43 @@ jobs:
           uci -q delete network.lan.ipaddr
           uci -q delete network.lan.netmask
           uci add_list "network.lan.ipaddr=${LAN_IP}/24"
-          uci commit network
         fi
 
-        # 2. 防火墙：开启 FullCone NAT；关闭软硬件流卸载，确保透明代理分流不漏流
+        # 2. 校园网隐私加固：伪装 WAN DHCP 主机名；开启 wan6 供 IPv6/P2P 直连但屏蔽校园网 IPv6 DNS
+        if uci -q get network.wan >/dev/null; then
+          uci set "network.wan.hostname=${WAN_HOSTNAME}"
+        fi
+        if uci -q get network.wan6 >/dev/null; then
+          uci set network.wan6.auto='1'
+          uci set network.wan6.disabled='0'
+          uci set network.wan6.peerdns='0'
+        fi
+        uci commit network
+
+        if uci -q get system.@system[0] >/dev/null; then
+          uci set system.@system[0].hostname='LocalGateway'
+          uci commit system
+        fi
+
+        # 兜底关闭 miniupnpd（防止外部自定义 config/.config 残留）
+        if [ -x /etc/init.d/miniupnpd ]; then
+          /etc/init.d/miniupnpd disable
+          /etc/init.d/miniupnpd stop >/dev/null 2>&1 || true
+        fi
+
+        # 3. 固定 WAN 出站 TTL/HopLimit（排除 ICMPv6，避免破坏 NDP/SLAAC 的 HopLimit=255 要求）
+        WAN_DEV=$(uci -q get network.wan.device)
+        [ -z "$WAN_DEV" ] && WAN_DEV="wan"
+        if [ "$WAN_DEV" = "pppoe-wan" ]; then
+          WAN_MATCH="\"${WAN_DEV}\""
+        else
+          WAN_MATCH="{ \"${WAN_DEV}\", \"pppoe-wan\" }"
+        fi
+        mkdir -p /etc/nftables.d
+        printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != icmpv6 ip6 hoplimit set %s\n}\n' \
+          "$WAN_MATCH" "$WAN_TTL" "$WAN_MATCH" "$WAN_TTL" > /etc/nftables.d/99-ttl-mask.nft
+
+        # 4. 防火墙：开启 FullCone NAT；关闭软硬件流卸载，确保透明代理分流不漏流
         if uci -q get firewall.@defaults[0] >/dev/null; then
           uci set firewall.@defaults[0].flow_offloading=0
           uci set firewall.@defaults[0].flow_offloading_hw=0
@@ -175,7 +242,7 @@ jobs:
           uci commit firewall
         fi
 
-        # 3. MT7621 双核四线程优化：数据包导向 + 中断均衡
+        # 5. MT7621 双核四线程优化：数据包导向 + 中断均衡
         if uci -q get network.globals >/dev/null; then
           uci set network.globals.packet_steering=1
           uci commit network
@@ -185,7 +252,7 @@ jobs:
           uci commit irqbalance
         fi
 
-        # 4. 无线国家码预设为 CN（解锁 5GHz 高频信道，保持默认开关状态）
+        # 6. 无线国家码预设为 CN（解锁 5GHz 高频信道，保持默认开关状态）
         [ ! -f /etc/config/wireless ] && [ -x /sbin/wifi ] && /sbin/wifi config >/dev/null 2>&1 || true
         if [ -f /etc/config/wireless ]; then
           for radio in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
@@ -194,7 +261,19 @@ jobs:
           uci commit wireless
         fi
 
-        # 5. 彻底修复自编译 25.12 官方源更新 404 报错（剔除第三方编译源与本地 vermagic kmods 源）
+        # 7. Nikki 256MB 低内存与离线防死循环配置固化（仅当固件包含 Nikki 时生效）
+        if [ -f /etc/config/nikki ] && uci -q get nikki.mixin >/dev/null; then
+          uci set nikki.mixin.geodata_loader='memconservative'
+          if [ "$PREBAKE_NIKKI" = "true" ] && [ -f /etc/nikki/run/ui/zashboard/index.html ]; then
+            uci set nikki.mixin.geox_auto_update='0'
+            uci set nikki.mixin.ui_path='ui'
+            uci set nikki.mixin.ui_name='zashboard'
+            uci set nikki.mixin.ui_url='https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip'
+          fi
+          uci commit nikki
+        fi
+
+        # 8. 彻底修复自编译 25.12 官方源更新 404 报错（剔除第三方编译源与本地 vermagic kmods 源）
         fix_feed_file() {
           f="$1"
           [ -f "$f" ] || return 0
@@ -243,7 +322,7 @@ jobs:
         vm.min_free_kbytes=8192
         EOF
 
-    - name: 校验 360 T6GS 并生成配置（含全套高频内核模块）
+    - name: 校验 360 T6GS 并生成配置（含全套高频内核模块、移除 UPnP）
       env:
         PROXY_SUITE: ${{ github.event.inputs.proxy_suite }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
@@ -318,6 +397,9 @@ jobs:
             '# CONFIG_PACKAGE_dnsmasq is not set' \
             'CONFIG_PACKAGE_dnsmasq-full=y' \
             'CONFIG_PACKAGE_dnsmasq_full_nftset=y' \
+            '# CONFIG_PACKAGE_luci-app-upnp is not set' \
+            '# CONFIG_PACKAGE_miniupnpd is not set' \
+            '# CONFIG_PACKAGE_miniupnpd-nftables is not set' \
             'CONFIG_PACKAGE_ca-bundle=y' \
             'CONFIG_PACKAGE_curl=y' \
             'CONFIG_PACKAGE_ip-full=y' \
@@ -325,13 +407,15 @@ jobs:
             'CONFIG_PACKAGE_luci-app-ramfree=y' \
             'CONFIG_PACKAGE_luci-app-irqbalance=y' \
             'CONFIG_PACKAGE_luci-app-ttyd=y' \
-            'CONFIG_PACKAGE_luci-app-upnp=y' \
             'CONFIG_PACKAGE_htop=y' \
             'CONFIG_PACKAGE_ethtool=y' > .config
 
           case "$PROXY_SUITE" in
             nikki)
-              echo 'CONFIG_PACKAGE_luci-app-nikki=y' >> .config
+              printf '%s\n' \
+                'CONFIG_PACKAGE_luci-app-nikki=y' \
+                'CONFIG_PACKAGE_nikki=y' \
+                'CONFIG_PACKAGE_mihomo=y' >> .config
               ;;
             passwall)
               printf '%s\n' \
@@ -366,11 +450,18 @@ jobs:
         PROXY_SUITE: ${{ github.event.inputs.proxy_suite }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
-        # 自动化解 dnsmasq 与 dnsmasq-full 共存导致的固件打包冲突
+        # 自动化解 dnsmasq 与 dnsmasq-full 共存冲突，并强制清理 UPnP 残留
         if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config && grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config; then
           echo "检测到 dnsmasq 与 dnsmasq-full 同时勾选，自动关闭基础版 dnsmasq"
           sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config
         fi
+
+        sed -i \
+          -e 's/^CONFIG_PACKAGE_luci-app-upnp=y$/# CONFIG_PACKAGE_luci-app-upnp is not set/' \
+          -e 's/^CONFIG_PACKAGE_miniupnpd=y$/# CONFIG_PACKAGE_miniupnpd is not set/' \
+          -e 's/^CONFIG_PACKAGE_miniupnpd-nftables=y$/# CONFIG_PACKAGE_miniupnpd-nftables is not set/' \
+          -e 's/^CONFIG_PACKAGE_miniupnpd-iptables=y$/# CONFIG_PACKAGE_miniupnpd-iptables is not set/' \
+          .config
 
         make defconfig
 
@@ -382,6 +473,10 @@ jobs:
           echo "错误：dnsmasq 与 dnsmasq-full 存在冲突，已中止！"
           exit 1
         fi
+        ! grep -qE '^CONFIG_PACKAGE_(luci-app-upnp|miniupnpd(-nftables|-iptables)?)=y$' .config || {
+          echo "错误：检测到 UPnP 仍处于启用状态，已中止！"
+          exit 1
+        }
 
         # 若未使用仓库 config/.config，核验所选代理插件未被 defconfig 静默丢弃
         if [ ! -f "config/.config" ] && [ "$PROXY_SUITE" != "none" ]; then
@@ -391,9 +486,15 @@ jobs:
           }
         fi
 
-        # 核验关键内核模块已生效，并统计缺失项（避免静默丢包）
+        # 若选中了 Nikki，强校验 mihomo 内核已同步选中
+        if grep -qx "CONFIG_PACKAGE_luci-app-nikki=y" .config; then
+          grep -qx "CONFIG_PACKAGE_mihomo=y" .config || { echo "错误：已选中 Nikki 但未编译 mihomo 内核，已中止！"; exit 1; }
+        fi
+
+        # 核验关键内核模块已生效，并统计缺失项
         if [ "$INJECT_FULL_KMODS" = "true" ]; then
           for req in \
+            CONFIG_PACKAGE_kmod-nft-core=y \
             CONFIG_PACKAGE_kmod-nft-tproxy=y \
             CONFIG_PACKAGE_kmod-nft-socket=y \
             CONFIG_PACKAGE_kmod-nft-compat=y \
@@ -417,6 +518,52 @@ jobs:
         find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
         make download -j$(nproc) || make download -j1 V=s
 
+    - name: 固化 Nikki 离线 GeoX 规则库与 Zashboard 面板
+      env:
+        PREBAKE_NIKKI: ${{ github.event.inputs.prebake_nikki_assets }}
+      run: |
+        rm -rf files/etc/nikki
+        if [ "$PREBAKE_NIKKI" != "true" ] || ! grep -qx "CONFIG_PACKAGE_luci-app-nikki=y" .config; then
+          echo "未启用 Nikki 或已关闭离线资源预置，跳过 GeoX 与面板固化。"
+          exit 0
+        fi
+
+        NIKKI_RUN="files/etc/nikki/run"
+        mkdir -p "${NIKKI_RUN}/ui/zashboard"
+
+        dl_verify() {
+          url="$1"
+          dest="$2"
+          min_bytes="$3"
+          echo ">>> 下载 $(basename "$dest") ..."
+          curl -fsSL --retry 4 --retry-delay 5 --connect-timeout 20 -o "$dest" "$url"
+          sz=$(wc -c < "$dest")
+          [ "$sz" -ge "$min_bytes" ] || { echo "错误：${dest} 文件过小 (${sz} bytes)，疑似下载异常！"; exit 1; }
+        }
+
+        # 严格按 Mihomo 源码区分大小写的默认路径固化四套 GeoX 数据库
+        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb" "${NIKKI_RUN}/geoip.metadb" 102400
+        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat" "${NIKKI_RUN}/GeoSite.dat" 102400
+        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat" "${NIKKI_RUN}/GeoIP.dat" 102400
+        dl_verify "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb" "${NIKKI_RUN}/ASN.mmdb" 102400
+
+        # 下载并展平 Zashboard 面板（兼容压缩包内带 dist/ 或直接根目录两种结构）
+        rm -rf /tmp/zashboard.zip /tmp/zashboard_dl
+        dl_verify "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip" "/tmp/zashboard.zip" 51200
+        mkdir -p /tmp/zashboard_dl
+        unzip -q /tmp/zashboard.zip -d /tmp/zashboard_dl
+        INDEX_FILE=$(find /tmp/zashboard_dl -type f -name 'index.html' | head -n 1)
+        [ -s "$INDEX_FILE" ] || { echo "错误：未在 Zashboard 压缩包中找到 index.html！"; exit 1; }
+        cp -a "$(dirname "$INDEX_FILE")/." "${NIKKI_RUN}/ui/zashboard/"
+        rm -rf /tmp/zashboard.zip /tmp/zashboard_dl
+
+        [ -s "${NIKKI_RUN}/ui/zashboard/index.html" ] || { echo "错误：Zashboard 面板落地校验失败！"; exit 1; }
+        chmod -R a+rX files/etc/nikki
+
+        echo ">>> Nikki 离线资产固化完成："
+        ls -lh "${NIKKI_RUN}"
+        du -sh "${NIKKI_RUN}"
+
     - name: 纯净全量编译固件
       run: |
         make -j$(nproc) || make -j1 V=s
@@ -424,9 +571,12 @@ jobs:
     - name: 整理输出与固件体检
       env:
         PROXY_SUITE: ${{ github.event.inputs.proxy_suite }}
+        PREBAKE_NIKKI: ${{ github.event.inputs.prebake_nikki_assets }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
         APK_MIRROR: ${{ github.event.inputs.apk_mirror }}
         LAN_IP: ${{ github.event.inputs.lan_ip }}
+        WAN_HOSTNAME: ${{ github.event.inputs.wan_hostname }}
+        WAN_TTL: ${{ github.event.inputs.wan_ttl }}
       run: |
         mkdir -p output
         cp -a bin/targets/ramips/mt7621/*360t6gs* output/ 2>/dev/null || true
@@ -441,6 +591,9 @@ jobs:
           (cd output && grep "360t6gs" sha256sums | sha256sum -c -)
         fi
 
+        NIKKI_BAKED="No"
+        [ -s "files/etc/nikki/run/ui/zashboard/index.html" ] && NIKKI_BAKED="Yes (GeoX x4 + Zashboard UI)"
+
         {
           echo "Build Time: $(date '+%Y-%m-%d %H:%M:%S %Z')"
           echo "Commit SHA: $(git rev-parse --short HEAD)"
@@ -448,8 +601,10 @@ jobs:
           echo "Device: Qihoo 360 T6GS (ramips/mt7621)"
           echo "Default LAN IP: ${LAN_IP}/24"
           echo "Default Proxy Suite: ${PROXY_SUITE}"
+          echo "Nikki Offline Assets: ${NIKKI_BAKED}"
           echo "Full Kmods Built-in: ${INJECT_FULL_KMODS} (Total: $(wc -l < output/installed-kmods.txt))"
           echo "APK Mirror Policy: ${APK_MIRROR}"
+          echo "Privacy Hardening: UPnP=Removed | WAN6=Enabled(NoPeerDNS) | WAN_Hostname=${WAN_HOSTNAME} | WAN_TTL=${WAN_TTL}"
           echo ""
           echo "=== Files ==="
           ls -lh output/*360t6gs*
