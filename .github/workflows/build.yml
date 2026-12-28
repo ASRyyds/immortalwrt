@@ -13,12 +13,12 @@ on:
           - 'aurora'
           - 'argon_v3'
       custom_wallpaper_url:
-        description: '可选：自定义离线壁纸图片直链（留空则使用主题自带壁纸，刷机后也可随时上传）'
+        description: '可选：自定义离线壁纸图片直链（<=8MB，留空用主题自带壁纸，刷机后可随时上传）'
         required: false
         default: ''
         type: string
       passwall_cores:
-        description: 'PassWall 预装代理内核（256MB 推荐默认 xray，按节点协议按需加选）'
+        description: 'PassWall 预装代理内核（256MB 推荐默认 xray；选三核时建议平时仅启用单一主核）'
         required: true
         default: 'xray'
         type: choice
@@ -26,6 +26,7 @@ on:
           - 'xray'
           - 'xray_hysteria'
           - 'xray_singbox'
+          - 'xray_hysteria_singbox'
       inject_full_kmods:
         description: '内置全套高频路由内核模块（解决商店装插件报内核限制）'
         required: true
@@ -85,6 +86,10 @@ env:
 permissions:
   contents: write
 
+concurrency:
+  group: build-360t6gs-${{ github.ref }}-${{ github.event.inputs.theme_choice }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -116,18 +121,44 @@ jobs:
         print(f"参数校验通过: LAN={ip}/24, WAN_HOSTNAME={host}, WAN_TTL={ttl}, CUSTOM_WP={bool(wp)}")
         ' "$LAN_IP" "$WAN_HOSTNAME" "$WAN_TTL" "$WALLPAPER_URL"
 
-    - name: 检出 ImmortalWrt 25.12 仓库
+    - name: 检出 ImmortalWrt 25.12 仓库（浅克隆加速）
       uses: actions/checkout@v4
       with:
         ref: openwrt-25.12
-        fetch-depth: 0
+        fetch-depth: 1
+
+    - name: 前置检查 360 T6GS 设备定义与闪存布局（Fail-Fast）
+      run: |
+        MK_FILE="target/linux/ramips/image/mt7621.mk"
+        DTS_FILE="target/linux/ramips/dts/mt7621_qihoo_360t6gs.dts"
+        [ -f "$MK_FILE" ] || { echo "错误：缺少 ${MK_FILE}！"; exit 1; }
+        grep -qE '^define Device/qihoo_360t6gs([[:space:]]|$)' "$MK_FILE" || {
+          echo "错误：${MK_FILE} 中未找到 qihoo_360t6gs 设备定义（官方 ImmortalWrt 主线不含该机型，请确认当前仓库已合入 360 T6GS 适配）！"
+          exit 1
+        }
+        [ -f "$DTS_FILE" ] || echo "警告：未在默认路径找到 ${DTS_FILE}，请确认 Device/qihoo_360t6gs 中的 DEVICE_DTS 指向正确！"
+
+        DEV_BLOCK=$(awk '/^define Device\/qihoo_360t6gs([[:space:]]|$)/{flag=1} flag{print} flag && /^endef([[:space:]]|$)/{flag=0}' "$MK_FILE")
+        echo ">>> 检测到 360 T6GS 设备定义："
+        echo "$DEV_BLOCK"
+
+        IMG_KB=$(echo "$DEV_BLOCK" | sed -nE 's/.*IMAGE_SIZE[[:space:]]*:=[[:space:]]*([0-9]+)[kK].*/\1/p' | head -n 1)
+        IMG_MB=$(echo "$DEV_BLOCK" | sed -nE 's/.*IMAGE_SIZE[[:space:]]*:=[[:space:]]*([0-9]+)[mM].*/\1/p' | head -n 1)
+        if [ -n "$IMG_KB" ] && [ "$IMG_KB" -le 16384 ]; then
+          echo "错误：检测到 IMAGE_SIZE=${IMG_KB}k（疑似 16MB SPI-NOR 布局），无法容纳 PassWall + Geodata + 全套 kmods！请使用 128MB NAND/UBI 设备树。"
+          exit 1
+        fi
+        if [ -n "$IMG_MB" ] && [ "$IMG_MB" -le 16 ]; then
+          echo "错误：检测到 IMAGE_SIZE=${IMG_MB}m（疑似 16MB SPI-NOR 布局），无法容纳 PassWall + Geodata + 全套 kmods！请使用 128MB NAND/UBI 设备树。"
+          exit 1
+        fi
 
     - name: 安装纯净编译依赖
       run: |
         sudo apt-get update
         sudo apt-get install -y \
           build-essential clang flex bison g++ gawk \
-          gcc-multilib g++-multilib gettext git \
+          gcc-multilib g++-multilib gettext git ca-certificates \
           libncurses-dev libssl-dev \
           python3-setuptools python3-dev \
           swig rsync unzip zlib1g-dev \
@@ -174,6 +205,10 @@ jobs:
           rm -rf feeds/passwall_packages/lang/golang feeds/passwall_packages/golang
           need_reindex=1
         fi
+        if [ -f "feeds/packages/lang/golang/golang-version.mk" ]; then
+          echo ">>> 官方 Go 工具链版本："
+          grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH):=' feeds/packages/lang/golang/golang-version.mk || true
+        fi
 
         clone_pkg() {
           repo="$1"
@@ -189,7 +224,6 @@ jobs:
             sleep 5
           done
           [ "$ok" = "1" ] || { echo "错误：拉取 ${repo} 失败！"; exit 1; }
-          # 修正第三方 LuCI 插件可能使用的相对路径 ../../luci.mk
           if [ -f "${dest}/Makefile" ]; then
             sed -i 's#include ../../luci.mk#include $(TOPDIR)/feeds/luci/luci.mk#g' "${dest}/Makefile"
           fi
@@ -215,7 +249,7 @@ jobs:
               [ -d "$old" ] && rm -rf "$old" && need_reindex=1
             done
             clone_pkg "https://github.com/jerrykuku/luci-theme-argon.git" "package/luci-theme-argon"
-            rm -rf package/luci-theme-argon/compat
+            [ -d "package/luci-theme-argon/compat" ] && rm -rf package/luci-theme-argon/compat
             ;;
         esac
 
@@ -254,9 +288,17 @@ jobs:
 
         mkdir -p "$BG_DIR"
         rm -f /tmp/custom_wp.bin
-        curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 20 -o /tmp/custom_wp.bin "$WP_URL"
+        curl -fsSL \
+          --proto '=http,https' --proto-redir '=http,https' \
+          --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 60 \
+          --max-filesize 8388608 \
+          -o /tmp/custom_wp.bin "$WP_URL"
         SZ=$(wc -c < /tmp/custom_wp.bin)
         [ "$SZ" -ge 10240 ] || { echo "错误：下载的自定义壁纸过小 (${SZ} bytes)，请检查链接是否为图片直链！"; exit 1; }
+        [ "$SZ" -le 8388608 ] || { echo "错误：自定义壁纸超过 8MB (${SZ} bytes)，请压缩后重试！"; exit 1; }
+        if [ "$SZ" -gt 1572864 ]; then
+          echo "警告：壁纸体积较大 (${SZ} bytes)，建议在 256MB 路由器上控制在 1.5MB 内以加快后台加载。"
+        fi
 
         MIME=$(file --brief --mime-type /tmp/custom_wp.bin)
         case "$MIME" in
@@ -270,6 +312,9 @@ jobs:
         chmod 644 "${BG_DIR}/custom-wallpaper.${EXT}"
         rm -f /tmp/custom_wp.bin
         echo ">>> 自定义离线壁纸已固化到 ${BG_DIR}/custom-wallpaper.${EXT} (${SZ} bytes)"
+        if [ "$THEME_CHOICE" = "aurora" ]; then
+          echo "提示：Aurora 主题刷机后如需将其设为登录/后台背景，请在 系统 -> Aurora Config 中上传或引用该路径。"
+        fi
 
     - name: 注入 360 T6GS 性能调优、默认主题锁定、IPv6 DNS 隔离与软件源修复脚本
       env:
@@ -284,18 +329,19 @@ jobs:
           files/etc/uci-defaults/99-t6gs-optimize \
           files/etc/uci-defaults/99-zzz-t6gs-optimize \
           files/etc/uci-defaults/zzz-99-t6gs-optimize \
+          files/etc/uci-defaults/zzzz-99-t6gs-optimize \
           files/etc/sysctl.d/99-t6gs-optimize.conf \
           files/etc/nftables.d/99-ttl-mask.nft
         mkdir -p files/etc/uci-defaults files/etc/sysctl.d
 
-        printf '#!/bin/sh\nLAN_IP="%s"\nAPK_MIRROR="%s"\nWAN_HOSTNAME="%s"\nWAN_TTL="%s"\nTHEME_CHOICE="%s"\n' \
-          "$(echo "$LAN_IP" | tr -d '[:space:]')" \
-          "$APK_MIRROR" \
-          "$(echo "$WAN_HOSTNAME" | tr -d '[:space:]')" \
-          "$WAN_TTL" \
-          "$THEME_CHOICE" > files/etc/uci-defaults/zzz-99-t6gs-optimize
+        printf "#!/bin/sh\nLAN_IP='%s'\nAPK_MIRROR='%s'\nWAN_HOSTNAME='%s'\nWAN_TTL='%s'\nTHEME_CHOICE='%s'\n" \
+          "$(echo "$LAN_IP" | tr -d "[:space:]'")" \
+          "$(echo "$APK_MIRROR" | tr -d "[:space:]'")" \
+          "$(echo "$WAN_HOSTNAME" | tr -d "[:space:]'")" \
+          "$(echo "$WAN_TTL" | tr -d "[:space:]'")" \
+          "$(echo "$THEME_CHOICE" | tr -d "[:space:]'")" > files/etc/uci-defaults/zzzz-99-t6gs-optimize
 
-        cat << 'EOF' >> files/etc/uci-defaults/zzz-99-t6gs-optimize
+        cat << 'EOF' >> files/etc/uci-defaults/zzzz-99-t6gs-optimize
 
         # 1. 自定义管理 IP（严格遵循 25.12 CIDR list 规范）
         if [ -n "$LAN_IP" ] && [ "$LAN_IP" != "192.168.1.1" ]; then
@@ -317,6 +363,12 @@ jobs:
 
         if uci -q get system.@system[0] >/dev/null; then
           uci set system.@system[0].hostname='LocalGateway'
+          # MT7621 上优先使用低 CPU 开销的 lz4（仅当内核确认支持时启用，否则保留默认 lzo-rle）
+          if [ -r /sys/block/zram0/comp_algorithm ] && grep -qw 'lz4' /sys/block/zram0/comp_algorithm; then
+            uci set system.@system[0].zram_comp_algo='lz4'
+          elif grep -qw 'lz4' /proc/crypto 2>/dev/null; then
+            uci set system.@system[0].zram_comp_algo='lz4'
+          fi
           uci commit system
         fi
 
@@ -340,8 +392,8 @@ jobs:
           uci commit luci
         fi
 
-        # 4. 固定 WAN 出站 TTL/HopLimit（排除 ICMPv6，避免破坏 NDP/SLAAC 的 HopLimit=255 要求）
-        WAN_DEV=$(uci -q get network.wan.device)
+        # 4. 固定 WAN 出站 TTL/HopLimit（排除 IGMP、组播/广播、ICMPv6，保护 NDP/SLAAC/MLD 与组播）
+        WAN_DEV=$(uci -q get network.wan.device | tr -d '[:space:]"')
         [ -z "$WAN_DEV" ] && WAN_DEV="wan"
         if [ "$WAN_DEV" = "pppoe-wan" ]; then
           WAN_MATCH="\"${WAN_DEV}\""
@@ -349,29 +401,35 @@ jobs:
           WAN_MATCH="{ \"${WAN_DEV}\", \"pppoe-wan\" }"
         fi
         mkdir -p /etc/nftables.d
-        printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != icmpv6 ip6 hoplimit set %s\n}\n' \
+        printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s meta nfproto ipv4 meta l4proto != igmp ip daddr != { 224.0.0.0/4, 255.255.255.255 } ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != ipv6-icmp ip6 daddr != ff00::/8 ip6 hoplimit set %s\n}\n' \
           "$WAN_MATCH" "$WAN_TTL" "$WAN_MATCH" "$WAN_TTL" > /etc/nftables.d/99-ttl-mask.nft
 
-        # 5. 防火墙：开启 FullCone NAT；关闭软硬件流卸载，确保 PassWall 透明代理不漏流
+        # 5. 防火墙：开启 IPv4 FullCone NAT；关闭软硬件流卸载，确保 PassWall 透明代理不漏流
         if uci -q get firewall.@defaults[0] >/dev/null; then
-          uci set firewall.@defaults[0].flow_offloading=0
-          uci set firewall.@defaults[0].flow_offloading_hw=0
-          uci set firewall.@defaults[0].fullcone=1
+          uci set firewall.@defaults[0].flow_offloading='0'
+          uci set firewall.@defaults[0].flow_offloading_hw='0'
+          uci set firewall.@defaults[0].fullcone='1'
           uci commit firewall
         fi
 
-        # 6. MT7621 双核四线程优化：数据包导向 + 中断均衡
+        # 6. MT7621 (2C4T) 优化：开启稳态数据包导向；预装 irqbalance 但默认关闭避免 SMT 中断抖动与内存占用
         if uci -q get network.globals >/dev/null; then
-          uci set network.globals.packet_steering=1
+          uci set network.globals.packet_steering='1'
           uci commit network
         fi
         if uci -q get irqbalance.irqbalance >/dev/null; then
-          uci set irqbalance.irqbalance.enabled=1
+          uci set irqbalance.irqbalance.enabled='0'
           uci commit irqbalance
         fi
+        if [ -x /etc/init.d/irqbalance ]; then
+          /etc/init.d/irqbalance disable
+          /etc/init.d/irqbalance stop >/dev/null 2>&1 || true
+        fi
 
-        # 7. 无线国家码预设为 CN（解锁 5GHz 高频信道，保持默认开关状态）
-        [ ! -f /etc/config/wireless ] && [ -x /sbin/wifi ] && /sbin/wifi config >/dev/null 2>&1 || true
+        # 7. 无线国家码预设为 CN（解锁 5GHz 149-165 高频信道，保持默认开关状态）
+        if [ ! -f /etc/config/wireless ] && [ -x /sbin/wifi ]; then
+          /sbin/wifi config >/dev/null 2>&1 || true
+        fi
         if [ -f /etc/config/wireless ]; then
           for radio in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
             uci set "wireless.${radio}.country=CN"
@@ -386,10 +444,11 @@ jobs:
           uci commit passwall
         fi
 
-        # 9. 彻底修复自编译 25.12 官方源更新 404 报错（剔除第三方编译源与本地 vermagic kmods 源）
+        # 9. 修复自编译 25.12 官方源更新 404 报错（剔除第三方编译源与本地 vermagic kmods 源）
         fix_feed_file() {
           f="$1"
           [ -f "$f" ] || return 0
+          [ -f "${f}.bak" ] || cp -a "$f" "${f}.bak"
           sed -i \
             -e '/\/passwall_packages\//d' \
             -e '/\/passwall\//d' \
@@ -408,16 +467,18 @@ jobs:
               sed -i -E 's#https?://[^ ]*/(releases|snapshots)/#https://mirrors.zju.edu.cn/immortalwrt/\1/#g' "$f"
               ;;
           esac
-          awk 'NF && !seen[$0]++' "$f" > "${f}.tmp" && mv "${f}.tmp" "$f"
+          awk 'NF && !seen[$0]++' "$f" > "${f}.tmp" && [ -s "${f}.tmp" ] && mv "${f}.tmp" "$f" || rm -f "${f}.tmp"
         }
 
         fix_feed_file /etc/apk/repositories.d/distfeeds.list
+        fix_feed_file /etc/apk/repositories.d/customfeeds.list
         fix_feed_file /etc/opkg/distfeeds.conf
+        fix_feed_file /etc/opkg/customfeeds.conf
 
         exit 0
         EOF
-        chmod 755 files/etc/uci-defaults/zzz-99-t6gs-optimize
-        sh -n files/etc/uci-defaults/zzz-99-t6gs-optimize
+        chmod 755 files/etc/uci-defaults/zzzz-99-t6gs-optimize
+        sh -n files/etc/uci-defaults/zzzz-99-t6gs-optimize
 
         cat << 'EOF' > files/etc/sysctl.d/99-t6gs-optimize.conf
         # 抗缓冲膨胀 + BBR 拥塞控制 + TCP Fast Open
@@ -425,14 +486,22 @@ jobs:
         net.ipv4.tcp_congestion_control=bbr
         net.ipv4.tcp_fastopen=3
 
-        # 256MB 内存连接追踪甜点值 + 加快僵尸连接回收
+        # 适度的千兆套接字缓冲区上限（避免 256MB 内存被大缓冲挤爆）
+        net.core.rmem_max=2097152
+        net.core.wmem_max=2097152
+
+        # 256MB 内存连接追踪甜点值 + 加快僵尸/短连接回收
         net.netfilter.nf_conntrack_max=32768
         net.netfilter.nf_conntrack_tcp_timeout_established=7200
+        net.netfilter.nf_conntrack_tcp_timeout_fin_wait=30
+        net.netfilter.nf_conntrack_tcp_timeout_close_wait=30
         net.netfilter.nf_conntrack_tcp_timeout_time_wait=30
+        net.netfilter.nf_conntrack_udp_timeout=30
+        net.netfilter.nf_conntrack_udp_timeout_stream=120
 
-        # 配合 ZRAM 的回收策略 + 8MB DMA 应急保留内存防高负载断流
+        # 配合 ZRAM 的回收策略 + 16MB DMA 应急保留内存防 Wi-Fi 6 高并发瞬时断流
         vm.swappiness=80
-        vm.min_free_kbytes=8192
+        vm.min_free_kbytes=16384
         EOF
 
     - name: 校验 360 T6GS 并生成配置（PassWall 离线全套 + 炫酷主题 + 全套高频内核模块）
@@ -493,7 +562,8 @@ jobs:
           'CONFIG_PACKAGE_kmod-crypto-aes=y' \
           'CONFIG_PACKAGE_kmod-crypto-gcm=y' \
           'CONFIG_PACKAGE_kmod-crypto-chacha20poly1305=y' \
-          'CONFIG_PACKAGE_kmod-zram=y' > /tmp/t6gs-kmods.conf
+          'CONFIG_PACKAGE_kmod-zram=y' \
+          'CONFIG_PACKAGE_kmod-lib-lz4=y' > /tmp/t6gs-kmods.conf
 
         if [ -f "config/.config" ]; then
           echo "提示：检测到仓库存在 config/.config，将优先加载自定义配置（如需全新 PassWall 配置请先删除仓库里的 config/.config）"
@@ -503,6 +573,7 @@ jobs:
             'CONFIG_TARGET_ramips=y' \
             'CONFIG_TARGET_ramips_mt7621=y' \
             'CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs=y' \
+            'CONFIG_PACKAGE_firewall4=y' \
             'CONFIG_PACKAGE_luci=y' \
             'CONFIG_PACKAGE_luci-theme-bootstrap=y' \
             'CONFIG_PACKAGE_uhttpd=y' \
@@ -518,13 +589,18 @@ jobs:
             'CONFIG_PACKAGE_curl=y' \
             'CONFIG_PACKAGE_ip-full=y' \
             'CONFIG_PACKAGE_zram-swap=y' \
+            'CONFIG_PACKAGE_kmod-lib-lz4=y' \
             'CONFIG_PACKAGE_luci-app-ramfree=y' \
+            'CONFIG_PACKAGE_luci-i18n-ramfree-zh-cn=y' \
             'CONFIG_PACKAGE_luci-app-irqbalance=y' \
+            'CONFIG_PACKAGE_luci-i18n-irqbalance-zh-cn=y' \
             'CONFIG_PACKAGE_luci-app-ttyd=y' \
+            'CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y' \
             'CONFIG_PACKAGE_htop=y' \
             'CONFIG_PACKAGE_ethtool=y' \
             'CONFIG_PACKAGE_luci-app-passwall=y' \
             'CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y' \
             'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y' \
             'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ChinaDNS_NG=y' \
             'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=y' \
@@ -542,6 +618,9 @@ jobs:
             '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_tuic_client is not set' \
             '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin is not set' \
             '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin is not set' \
+            '# CONFIG_XRAY_CORE_COMPRESS_UPX is not set' \
+            '# CONFIG_SING_BOX_COMPRESS_UPX is not set' \
+            '# CONFIG_HYSTERIA_COMPRESS_UPX is not set' \
             'CONFIG_PACKAGE_xray-core=y' \
             'CONFIG_PACKAGE_chinadns-ng=y' \
             'CONFIG_PACKAGE_geoview=y' \
@@ -568,6 +647,13 @@ jobs:
                 'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y' \
                 'CONFIG_PACKAGE_sing-box=y' \
                 '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria is not set' >> .config
+              ;;
+            xray_hysteria_singbox)
+              printf '%s\n' \
+                'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=y' \
+                'CONFIG_PACKAGE_hysteria=y' \
+                'CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y' \
+                'CONFIG_PACKAGE_sing-box=y' >> .config
               ;;
           esac
         fi
@@ -614,7 +700,7 @@ jobs:
         PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
-        # 自动化解 dnsmasq 冲突、清除 UPnP 残留、禁止旧版 argon-config 与 Argon v3 冲突
+        # 自动化解 dnsmasq 冲突、清除 UPnP 残留、禁止旧版 argon-config 与 Argon v3 冲突、关闭 UPX
         if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config && grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config; then
           echo "检测到 dnsmasq 与 dnsmasq-full 同时勾选，自动关闭基础版 dnsmasq"
           sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config
@@ -626,6 +712,9 @@ jobs:
           -e 's/^CONFIG_PACKAGE_miniupnpd-nftables=y$/# CONFIG_PACKAGE_miniupnpd-nftables is not set/' \
           -e 's/^CONFIG_PACKAGE_miniupnpd-iptables=y$/# CONFIG_PACKAGE_miniupnpd-iptables is not set/' \
           -e 's/^CONFIG_PACKAGE_luci-app-argon-config=y$/# CONFIG_PACKAGE_luci-app-argon-config is not set/' \
+          -e 's/^CONFIG_XRAY_CORE_COMPRESS_UPX=y$/# CONFIG_XRAY_CORE_COMPRESS_UPX is not set/' \
+          -e 's/^CONFIG_SING_BOX_COMPRESS_UPX=y$/# CONFIG_SING_BOX_COMPRESS_UPX is not set/' \
+          -e 's/^CONFIG_HYSTERIA_COMPRESS_UPX=y$/# CONFIG_HYSTERIA_COMPRESS_UPX is not set/' \
           .config
 
         make defconfig
@@ -643,6 +732,14 @@ jobs:
           exit 1
         }
 
+        # 360 T6GS 无线驱动提醒（MT7905DAN+MT7975DN 对应 mt7915）
+        if ! grep -qx "CONFIG_PACKAGE_kmod-mt7915-firmware=y" .config; then
+          echo "警告：未检测到 CONFIG_PACKAGE_kmod-mt7915-firmware=y，请核验 mt7621.mk 中 360 T6GS 的无线驱动定义！"
+        else
+          echo ">>> Wi-Fi 6 驱动已生效："
+          grep -E '^CONFIG_PACKAGE_kmod-mt7915.*=y$' .config | sort || true
+        fi
+
         # 所选炫酷主题及其配置面板强校验
         case "$THEME_CHOICE" in
           kucat)
@@ -658,10 +755,11 @@ jobs:
             ;;
         esac
 
-        # PassWall 核心与离线规则库强校验（未使用外部自定义 config/.config 时）
+        # PassWall 核心、nftables 透明代理与离线规则库强校验
         if [ ! -f "config/.config" ]; then
           for pw_req in \
             CONFIG_PACKAGE_luci-app-passwall=y \
+            CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y \
             CONFIG_PACKAGE_xray-core=y \
             CONFIG_PACKAGE_chinadns-ng=y \
             CONFIG_PACKAGE_geoview=y \
@@ -671,14 +769,18 @@ jobs:
             grep -qx "$pw_req" .config || { echo "错误：PassWall 必要组件 ${pw_req} 未生效，已中止！"; exit 1; }
           done
 
-          if [ "$PASSWALL_CORES" = "xray_hysteria" ]; then
+          if [ "$PASSWALL_CORES" = "xray_hysteria" ] || [ "$PASSWALL_CORES" = "xray_hysteria_singbox" ]; then
             grep -qx "CONFIG_PACKAGE_hysteria=y" .config || { echo "错误：未启用 hysteria 内核，已中止！"; exit 1; }
-          elif [ "$PASSWALL_CORES" = "xray_singbox" ]; then
+          fi
+          if [ "$PASSWALL_CORES" = "xray_singbox" ] || [ "$PASSWALL_CORES" = "xray_hysteria_singbox" ]; then
             grep -qx "CONFIG_PACKAGE_sing-box=y" .config || { echo "错误：未启用 sing-box 内核，已中止！"; exit 1; }
           fi
 
           echo ">>> PassWall 离线全套组件校验通过："
-          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|dns2socks|microsocks)=y$' .config | sort
+          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|luci-app-passwall_Nftables_Transparent_Proxy|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|dns2socks|microsocks)=y$' .config | sort
+        elif grep -qx "CONFIG_PACKAGE_luci-app-passwall=y" .config && grep -qx "CONFIG_PACKAGE_firewall4=y" .config; then
+          grep -qx "CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y" .config || \
+            echo "警告：自定义 config/.config 使用了 firewall4 + PassWall，但未启用 Nftables_Transparent_Proxy！"
         fi
 
         # 核验关键内核模块已生效
@@ -699,7 +801,7 @@ jobs:
         fi
 
         make download -j$(nproc) || true
-        find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
+        find dl -maxdepth 1 -type f ! -name '*.dl' -size -1024c -exec rm -f {} \;
         make download -j$(nproc) || make download -j1 V=s
 
     - name: 纯净全量编译固件
@@ -719,32 +821,43 @@ jobs:
         mkdir -p output
         cp -a bin/targets/ramips/mt7621/*360t6gs* output/ 2>/dev/null || true
         cp bin/targets/ramips/mt7621/sha256sums output/ 2>/dev/null || true
+        cp bin/targets/ramips/mt7621/profiles.json output/ 2>/dev/null || true
         cp .config output/config.seed
         grep '^CONFIG_PACKAGE_kmod-.*=y$' .config | sort > output/installed-kmods.txt
 
         BIN_FILE=$(ls output/*360t6gs*-sysupgrade.bin 2>/dev/null | head -n 1)
         [ -s "$BIN_FILE" ] || { echo "错误：未生成有效的 360t6gs sysupgrade.bin 固件！"; exit 1; }
 
-        if [ -f "output/sha256sums" ]; then
+        if [ -f "output/sha256sums" ] && grep -q "360t6gs" output/sha256sums; then
           (cd output && grep "360t6gs" sha256sums | sha256sum -c -)
         fi
 
+        get_pkg_ver() {
+          mk="$1"
+          [ -f "$mk" ] || { echo "unknown"; return; }
+          v=$(sed -nE 's/^(PKG_VERSION|LUCI_PKG_VERSION)[[:space:]]*:=[[:space:]]*([^[:space:]]+).*/\2/p' "$mk" | head -n 1)
+          [ -n "$v" ] && echo "$v" || echo "git-$(git -C "$(dirname "$mk")" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        }
+
         PW_CORES=$(grep -E '^CONFIG_PACKAGE_(xray-core|hysteria|sing-box)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
+        WIFI_KMODS=$(grep -E '^CONFIG_PACKAGE_kmod-mt7915.*=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
         case "$THEME_CHOICE" in
-          kucat)    THEME_LABEL="KuCat v3.3 + luci-app-kucat-config" ;;
-          aurora)   THEME_LABEL="Aurora v1.4 + luci-app-aurora-config" ;;
-          argon_v3) THEME_LABEL="Argon v3.2 (Built-in Argon Config)" ;;
+          kucat)    THEME_LABEL="KuCat ($(get_pkg_ver package/luci-theme-kucat/Makefile)) + luci-app-kucat-config" ;;
+          aurora)   THEME_LABEL="Aurora ($(get_pkg_ver package/luci-theme-aurora/Makefile)) + luci-app-aurora-config" ;;
+          argon_v3) THEME_LABEL="Argon ($(get_pkg_ver package/luci-theme-argon/Makefile)) (Built-in Argon Config)" ;;
         esac
 
         {
           echo "Build Time: $(date '+%Y-%m-%d %H:%M:%S %Z')"
           echo "Commit SHA: $(git rev-parse --short HEAD)"
           echo "Branch: openwrt-25.12"
-          echo "Device: Qihoo 360 T6GS (ramips/mt7621)"
+          echo "Device: Qihoo 360 T6GS (ramips/mt7621, mipsel_24kc, 128MB Flash + 256MB RAM)"
           echo "Default LAN IP: ${LAN_IP}/24"
           echo "Default Theme: ${THEME_LABEL} (Fallback: bootstrap)"
-          echo "Proxy Suite: PassWall (Cores: ${PW_CORES:-custom} | GeoIP + GeoSite + Geoview + ChinaDNS-NG)"
+          echo "Proxy Suite: PassWall (Backend: fw4/nftables | Cores: ${PW_CORES:-custom} | GeoIP + GeoSite + Geoview + ChinaDNS-NG)"
+          echo "Wi-Fi 6 Drivers: ${WIFI_KMODS:-check mt7621.mk}"
           echo "Full Kmods Built-in: ${INJECT_FULL_KMODS} (Total: $(wc -l < output/installed-kmods.txt))"
+          echo "Tuning: BBR+fq_codel | FullCone=1 | FlowOffload=0 | PacketSteering=1 | IRQBalance=0(Installed) | ZRAM=lz4(AutoFallback) | Conntrack=32768 | MinFree=16MB"
           echo "APK Mirror Policy: ${APK_MIRROR}"
           echo "Privacy Hardening: UPnP=Removed | WAN6=Enabled(NoPeerDNS) | WAN_Hostname=${WAN_HOSTNAME} | WAN_TTL=${WAN_TTL}"
           echo ""
@@ -759,6 +872,8 @@ jobs:
       with:
         name: immortalwrt-25.12-360t6gs-pw-${{ github.event.inputs.theme_choice }}-${{ github.run_number }}
         path: output/
+        retention-days: 30
+        if-no-files-found: error
 
     - name: 发布 Release
       if: github.event.inputs.release == 'true' && success()
