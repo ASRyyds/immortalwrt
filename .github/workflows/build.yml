@@ -227,15 +227,42 @@ jobs:
 
         need_reindex=0
 
-        # 清理可能覆盖官方 25.12 工具链的第三方 golang
+        # 清理可能冲突的第三方 golang 目录
         if [ -d "feeds/passwall_packages/lang/golang" ] || [ -d "feeds/passwall_packages/golang" ]; then
           rm -rf feeds/passwall_packages/lang/golang feeds/passwall_packages/golang
           need_reindex=1
         fi
-        if [ -f "feeds/packages/lang/golang/golang-version.mk" ]; then
-          echo ">>> 官方 Go 工具链版本："
-          grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH):=' feeds/packages/lang/golang/golang-version.mk || true
+
+        # 检查官方 Go 工具链版本；低于 1.27 时自动升级为 sbwml/packages_lang_golang (27.x)，满足新版 xray-core 要求
+        GO_VER_FILE="feeds/packages/lang/golang/golang-version.mk"
+        GO_CUR_MM=$(sed -nE 's/^GO_VERSION_MAJOR_MINOR:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$GO_VER_FILE" 2>/dev/null | head -n 1)
+        echo ">>> 官方源 Go 工具链版本：${GO_CUR_MM:-unknown}"
+        if ! python3 -c 'import sys; v = tuple(int(x) for x in sys.argv[1].split(".")[:2]); sys.exit(0 if v >= (1, 27) else 1)' "${GO_CUR_MM:-0.0}"; then
+          echo ">>> 检测到 Go ${GO_CUR_MM:-unknown} < 1.27（新版 xray-core 要求 >= 1.27），自动升级 feeds/packages/lang/golang 到 27.x..."
+          go_ok=0
+          for attempt in 1 2 3; do
+            rm -rf feeds/packages/lang/golang
+            if git clone --depth=1 -b 27.x https://github.com/sbwml/packages_lang_golang.git feeds/packages/lang/golang; then
+              go_ok=1
+              break
+            fi
+            sleep 5
+          done
+          [ "$go_ok" = "1" ] || { echo "错误：拉取 Go 1.27.x 工具链失败！"; exit 1; }
+          need_reindex=1
         fi
+
+        [ -f "feeds/packages/lang/golang/golang/Makefile" ] && [ -f "$GO_VER_FILE" ] || {
+          echo "错误：feeds/packages/lang/golang 目录结构异常，缺少 golang/Makefile 或 golang-version.mk！"
+          exit 1
+        }
+        GO_NEW_MM=$(sed -nE 's/^GO_VERSION_MAJOR_MINOR:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$GO_VER_FILE" | head -n 1)
+        GO_NEW_PATCH=$(sed -nE 's/^GO_VERSION_PATCH:=[[:space:]]*([^[:space:]]+).*/\1/p' "$GO_VER_FILE" | head -n 1)
+        echo ">>> 最终编译 Go 工具链版本：${GO_NEW_MM}.${GO_NEW_PATCH:-0}"
+        python3 -c 'import sys; v = tuple(int(x) for x in sys.argv[1].split(".")[:2]); sys.exit(0 if v >= (1, 27) else 1)' "${GO_NEW_MM:-0.0}" || {
+          echo "错误：升级后 Go 版本仍低于 1.27 (${GO_NEW_MM})！"
+          exit 1
+        }
 
         # 彻底清理官方 feeds 中与 PassWall 同名冲突的包（防止 25.12 v2ray-geodata 等定义冲突）
         for dup in xray-core sing-box hysteria chinadns-ng geoview tcping dns2socks microsocks ipt2socks v2ray-geodata v2ray-geoip v2ray-geosite; do
@@ -314,6 +341,11 @@ jobs:
         ./scripts/feeds install -a
         ./scripts/feeds install -a -f -p passwall_packages
         ./scripts/feeds install -a -f -p passwall
+
+        [ -f "package/feeds/packages/golang/Makefile" ] || {
+          echo "错误：package/feeds/packages/golang 未正确安装！"
+          exit 1
+        }
 
         if [ "$INCLUDE_ISTORE" = "true" ]; then
           find_feed_for_pkg() {
