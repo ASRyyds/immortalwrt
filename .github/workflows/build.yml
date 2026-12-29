@@ -233,12 +233,27 @@ jobs:
           need_reindex=1
         fi
 
-        # 检查官方 Go 工具链版本；低于 1.27 时自动升级为 sbwml/packages_lang_golang (27.x)，满足新版 xray-core 要求
-        GO_VER_FILE="feeds/packages/lang/golang/golang-version.mk"
-        GO_CUR_MM=$(sed -nE 's/^GO_VERSION_MAJOR_MINOR:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$GO_VER_FILE" 2>/dev/null | head -n 1)
-        echo ">>> 官方源 Go 工具链版本：${GO_CUR_MM:-unknown}"
+        # 检查官方 Go 工具链版本（新版版本号位于 golang/Makefile，兼容旧版 golang-version.mk）
+        detect_go_ver() {
+          for f in feeds/packages/lang/golang/golang/Makefile feeds/packages/lang/golang/golang-version.mk; do
+            [ -f "$f" ] || continue
+            mm=$(sed -nE 's/^[[:space:]]*GO_VERSION_MAJOR_MINOR[[:space:]]*:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$f" | head -n 1)
+            patch=$(sed -nE 's/^[[:space:]]*GO_VERSION_PATCH[[:space:]]*:=[[:space:]]*([0-9]+).*/\1/p' "$f" | head -n 1)
+            if [ -n "$mm" ]; then
+              echo "${mm}|${patch}"
+              return 0
+            fi
+          done
+          echo "|"
+        }
+
+        GO_CUR_RAW=$(detect_go_ver)
+        GO_CUR_MM="${GO_CUR_RAW%%|*}"
+        GO_CUR_PATCH="${GO_CUR_RAW#*|}"
+        echo ">>> 官方源 Go 工具链版本：${GO_CUR_MM:-unknown}${GO_CUR_PATCH:+.${GO_CUR_PATCH}}"
+
         if ! python3 -c 'import sys; v = tuple(int(x) for x in sys.argv[1].split(".")[:2]); sys.exit(0 if v >= (1, 27) else 1)' "${GO_CUR_MM:-0.0}"; then
-          echo ">>> 检测到 Go ${GO_CUR_MM:-unknown} < 1.27（新版 xray-core 要求 >= 1.27），自动升级 feeds/packages/lang/golang 到 27.x..."
+          echo ">>> 检测到 Go ${GO_CUR_MM:-unknown} 低于 1.27（新版 xray-core 要求 >= 1.27），自动升级 feeds/packages/lang/golang 到 27.x..."
           go_ok=0
           for attempt in 1 2 3; do
             rm -rf feeds/packages/lang/golang
@@ -252,15 +267,17 @@ jobs:
           need_reindex=1
         fi
 
-        [ -f "feeds/packages/lang/golang/golang/Makefile" ] && [ -f "$GO_VER_FILE" ] || {
-          echo "错误：feeds/packages/lang/golang 目录结构异常，缺少 golang/Makefile 或 golang-version.mk！"
+        [ -f "feeds/packages/lang/golang/golang/Makefile" ] && [ -f "feeds/packages/lang/golang/golang-package.mk" ] || {
+          echo "错误：feeds/packages/lang/golang 目录结构异常，缺少 golang/Makefile 或 golang-package.mk！"
+          ls -la feeds/packages/lang/golang/ || true
           exit 1
         }
-        GO_NEW_MM=$(sed -nE 's/^GO_VERSION_MAJOR_MINOR:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$GO_VER_FILE" | head -n 1)
-        GO_NEW_PATCH=$(sed -nE 's/^GO_VERSION_PATCH:=[[:space:]]*([^[:space:]]+).*/\1/p' "$GO_VER_FILE" | head -n 1)
-        echo ">>> 最终编译 Go 工具链版本：${GO_NEW_MM}.${GO_NEW_PATCH:-0}"
+        GO_NEW_RAW=$(detect_go_ver)
+        GO_NEW_MM="${GO_NEW_RAW%%|*}"
+        GO_NEW_PATCH="${GO_NEW_RAW#*|}"
+        echo ">>> 最终编译 Go 工具链版本：${GO_NEW_MM:-unknown}${GO_NEW_PATCH:+.${GO_NEW_PATCH}}"
         python3 -c 'import sys; v = tuple(int(x) for x in sys.argv[1].split(".")[:2]); sys.exit(0 if v >= (1, 27) else 1)' "${GO_NEW_MM:-0.0}" || {
-          echo "错误：升级后 Go 版本仍低于 1.27 (${GO_NEW_MM})！"
+          echo "错误：升级后 Go 版本仍低于 1.27 (${GO_NEW_MM:-unknown})！"
           exit 1
         }
 
