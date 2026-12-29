@@ -898,7 +898,7 @@ jobs:
 
         make defconfig
 
-        # 2. 带完整依赖链诊断的强校验函数（一次性列出所有未生效项及原因）
+        # 2. 带完整依赖链与 Kconfig 定义诊断的强校验函数
         FAIL_COUNT=0
         require_pkg() {
           sym="$1"
@@ -918,6 +918,19 @@ jobs:
               else
                 echo "  -> tmp/.packageinfo 中未收录包 ${pkg_name}（源缺失或 Makefile 语法/路径有误）"
               fi
+            fi
+            if [ -f tmp/.config-package.in ]; then
+              echo "  -> tmp/.config-package.in 真实 Kconfig 定义："
+              grep -n -B 3 -A 20 -E "^[[:space:]]*config PACKAGE_${pkg_name}$" tmp/.config-package.in \
+                | sed 's/^/  -> /' || echo "  -> 未在 tmp/.config-package.in 中找到 config PACKAGE_${pkg_name}"
+            fi
+            if [ "$pkg_name" = "luci-app-store" ]; then
+              echo "  -> 检查 luci-app-store 子依赖状态："
+              for d in curl tar libuci-lua mount-utils luci-lib-taskd luci-lua-runtime taskd luci-lib-xterm; do
+                cfg_line=$(grep -E "^#? ?CONFIG_PACKAGE_${d}(=| )" .config || echo '无记录')
+                in_pkg=$(grep -qx "Package: ${d}" tmp/.packageinfo 2>/dev/null && echo '已收录' || echo '未收录')
+                echo "  -> 子依赖 ${d}: [.packageinfo=${in_pkg}] [.config=${cfg_line}]"
+              done
             fi
             FAIL_COUNT=$((FAIL_COUNT + 1))
           fi
