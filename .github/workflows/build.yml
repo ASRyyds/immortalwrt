@@ -126,9 +126,14 @@ jobs:
         python3 -c '
         import ipaddress, re, sys
         ip = ipaddress.IPv4Address(sys.argv[1].strip())
-        assert ip.is_private and not ip.is_loopback and ip.packed[3] not in (0, 255), "必须是合法的私有内网主机 IPv4 地址"
+        rfc1918 = (
+            ipaddress.IPv4Network("10.0.0.0/8"),
+            ipaddress.IPv4Network("172.16.0.0/12"),
+            ipaddress.IPv4Network("192.168.0.0/16"),
+        )
+        assert any(ip in net for net in rfc1918) and ip.packed[3] not in (0, 255), "必须是合法的 RFC1918 私网主机 IPv4 地址 (10.x / 172.16-31.x / 192.168.x)"
         host = sys.argv[2].strip()
-        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", host), "WAN 主机名仅支持字母、数字和连字符，且不能以连字符开头"
+        assert re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host), "WAN 主机名仅支持字母、数字和连字符，且不能以连字符开头或结尾"
         ttl = int(sys.argv[3].strip())
         assert ttl in (64, 128), "WAN TTL 必须是 64 或 128"
         wp = sys.argv[4].strip()
@@ -158,8 +163,8 @@ jobs:
         echo ">>> 检测到 360 T6GS 设备定义："
         echo "$DEV_BLOCK"
 
-        IMG_KB=$(echo "$DEV_BLOCK" | sed -nE 's/.*IMAGE_SIZE[[:space:]]*:=[[:space:]]*([0-9]+)[kK].*/\1/p' | head -n 1)
-        IMG_MB=$(echo "$DEV_BLOCK" | sed -nE 's/.*IMAGE_SIZE[[:space:]]*:=[[:space:]]*([0-9]+)[mM].*/\1/p' | head -n 1)
+        IMG_KB=$(echo "$DEV_BLOCK" | sed -nE 's/.*IMAGE_SIZE[[:space:]]*:=[[:space:]]*([0-9]+)[kK].*/\1/p' | head -n 1 || true)
+        IMG_MB=$(echo "$DEV_BLOCK" | sed -nE 's/.*IMAGE_SIZE[[:space:]]*:=[[:space:]]*([0-9]+)[mM].*/\1/p' | head -n 1 || true)
         if [ -n "$IMG_KB" ] && [ "$IMG_KB" -le 16384 ]; then
           echo "错误：检测到 IMAGE_SIZE=${IMG_KB}k（疑似 16MB SPI-NOR 布局），无法容纳 PassWall + Geodata + 全套 kmods！请使用 128MB NAND/UBI 设备树。"
           exit 1
@@ -237,8 +242,8 @@ jobs:
         detect_go_ver() {
           for f in feeds/packages/lang/golang/golang/Makefile feeds/packages/lang/golang/golang-version.mk; do
             [ -f "$f" ] || continue
-            mm=$(sed -nE 's/^[[:space:]]*GO_VERSION_MAJOR_MINOR[[:space:]]*:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$f" | head -n 1)
-            patch=$(sed -nE 's/^[[:space:]]*GO_VERSION_PATCH[[:space:]]*:=[[:space:]]*([0-9]+).*/\1/p' "$f" | head -n 1)
+            mm=$(sed -nE 's/^[[:space:]]*GO_VERSION_MAJOR_MINOR[[:space:]]*:=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' "$f" | head -n 1 || true)
+            patch=$(sed -nE 's/^[[:space:]]*GO_VERSION_PATCH[[:space:]]*:=[[:space:]]*([0-9]+).*/\1/p' "$f" | head -n 1 || true)
             if [ -n "$mm" ]; then
               echo "${mm}|${patch}"
               return 0
@@ -258,6 +263,7 @@ jobs:
           for attempt in 1 2 3; do
             rm -rf feeds/packages/lang/golang
             if git clone --depth=1 -b 27.x https://github.com/sbwml/packages_lang_golang.git feeds/packages/lang/golang; then
+              rm -rf feeds/packages/lang/golang/.git
               go_ok=1
               break
             fi
@@ -281,6 +287,19 @@ jobs:
           exit 1
         }
 
+        # 默认 golang/host 已是 Go 1.27.x：仅扫描 Makefile 将 golang1.27/host 重定向到 golang/host，彻底消除警告且不触碰 .git
+        if [ ! -d "feeds/packages/lang/golang/golang1.27" ]; then
+          GO127_COUNT=0
+          while IFS= read -r mk_file; do
+            [ -n "$mk_file" ] || continue
+            sed -i 's#golang1\.27/host#golang/host#g' "$mk_file"
+            echo ">>> 已修正构建依赖 (golang1.27/host -> golang/host)：${mk_file}"
+            GO127_COUNT=$((GO127_COUNT + 1))
+            need_reindex=1
+          done < <(find feeds -name 'Makefile' -type f -exec grep -l 'golang1\.27/host' {} + 2>/dev/null || true)
+          echo ">>> 共重定向 golang1.27/host 引用：${GO127_COUNT} 处"
+        fi
+
         # 彻底清理官方 feeds 中与 PassWall 同名冲突的包（防止 25.12 v2ray-geodata 等定义冲突）
         for dup in xray-core sing-box hysteria chinadns-ng geoview tcping dns2socks microsocks ipt2socks v2ray-geodata v2ray-geoip v2ray-geosite; do
           while IFS= read -r dup_dir; do
@@ -288,9 +307,7 @@ jobs:
             echo ">>> 移除官方源冲突包目录：${dup_dir}"
             rm -rf "$dup_dir"
             need_reindex=1
-          done <<EOF_DUP
-        $(find feeds/packages -mindepth 2 -maxdepth 2 -type d -name "$dup" 2>/dev/null || true)
-        EOF_DUP
+          done < <(find feeds/packages -mindepth 2 -maxdepth 2 -type d -name "$dup" 2>/dev/null || true)
         done
         if [ -d "feeds/luci/applications/luci-app-passwall" ]; then
           rm -rf feeds/luci/applications/luci-app-passwall
@@ -300,7 +317,7 @@ jobs:
         # 修正 iStore 全目录 Makefile 的相对 luci.mk 路径
         if [ "$INCLUDE_ISTORE" = "true" ]; then
           fix_luci_mk "feeds/istore"
-          ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1)
+          ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1 || true)
           if [ -n "$ISTORE_MK" ]; then
             echo ">>> 检测到 iStore Makefile: ${ISTORE_MK}"
             grep -E '^(PKG_VERSION|LUCI_DEPENDS|LUCI_EXTRA_DEPENDS|TARGET_CONFIGURE_OPTS.*USE_APK)' "$ISTORE_MK" || true
@@ -518,10 +535,8 @@ jobs:
 
         if uci -q get system.@system[0] >/dev/null; then
           uci set system.@system[0].hostname='LocalGateway'
-          # MT7621 上优先使用低 CPU 开销的 lz4（仅当内核确认支持时启用，否则保留默认 lzo-rle）
+          # 仅当 zram0 自身明确支持 lz4 时启用，否则安全保留内核默认算法
           if [ -r /sys/block/zram0/comp_algorithm ] && grep -qw 'lz4' /sys/block/zram0/comp_algorithm; then
-            uci set system.@system[0].zram_comp_algo='lz4'
-          elif grep -qw 'lz4' /proc/crypto 2>/dev/null; then
             uci set system.@system[0].zram_comp_algo='lz4'
           fi
           uci commit system
@@ -533,7 +548,7 @@ jobs:
           /etc/init.d/miniupnpd stop >/dev/null 2>&1 || true
         fi
 
-        # 3. 锁定所选炫酷主题为系统默认（避免重复注册，保留 bootstrap 兜底）
+        # 3. 锁定所选炫酷主题为系统默认（精准行尾匹配避免重复注册，保留 bootstrap 兜底）
         case "$THEME_CHOICE" in
           kucat)    THEME_DIR="kucat";  THEME_KEY="KuCat" ;;
           aurora)   THEME_DIR="aurora"; THEME_KEY="Aurora" ;;
@@ -541,13 +556,13 @@ jobs:
           *)        THEME_DIR="";       THEME_KEY="" ;;
         esac
         if [ -n "$THEME_DIR" ] && [ -d "/www/luci-static/${THEME_DIR}" ]; then
-          uci show luci.themes 2>/dev/null | grep -q "/luci-static/${THEME_DIR}" || \
+          uci show luci.themes 2>/dev/null | grep -qE "='/luci-static/${THEME_DIR}'$" || \
             uci set "luci.themes.${THEME_KEY}=/luci-static/${THEME_DIR}"
           uci set "luci.main.mediaurlbase=/luci-static/${THEME_DIR}"
           uci commit luci
         fi
 
-        # 4. 固定 WAN 出站 TTL/HopLimit（仅匹配 wan/pppoe-wan，不影响 OpenVPN tun0；排除 IGMP、组播/广播、ICMPv6）
+        # 4. 固定 WAN 出站 TTL/HopLimit（仅匹配 wan/pppoe-wan，不影响 OpenVPN tun0；排除 IGMP、组播/广播、ICMPv6；避免匿名否定区间集）
         WAN_DEV=$(uci -q get network.wan.device | tr -d '[:space:]"')
         [ -z "$WAN_DEV" ] && WAN_DEV="wan"
         if [ "$WAN_DEV" = "pppoe-wan" ]; then
@@ -556,7 +571,7 @@ jobs:
           WAN_MATCH="{ \"${WAN_DEV}\", \"pppoe-wan\" }"
         fi
         mkdir -p /etc/nftables.d
-        printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s meta nfproto ipv4 meta l4proto != igmp ip daddr != { 224.0.0.0/4, 255.255.255.255 } ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != ipv6-icmp ip6 daddr != ff00::/8 ip6 hoplimit set %s\n}\n' \
+        printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s meta nfproto ipv4 ip protocol != igmp ip daddr != 224.0.0.0/4 ip daddr != 255.255.255.255 ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != ipv6-icmp ip6 daddr != ff00::/8 ip6 hoplimit set %s\n}\n' \
           "$WAN_MATCH" "$WAN_TTL" "$WAN_MATCH" "$WAN_TTL" > /etc/nftables.d/99-ttl-mask.nft
 
         # 5. 防火墙：开启 IPv4 FullCone NAT；关闭软硬件流卸载，确保 PassWall 透明代理不漏流
@@ -599,11 +614,16 @@ jobs:
           uci commit passwall
         fi
 
-        # 9. 修复自编译 25.12 官方源更新 404 报错（剔除第三方编译源与本地 vermagic kmods 源）
+        # 9. 修复自编译 25.12 官方源更新 404 报错（备份放于上级目录，保持 repositories.d 纯净）
         fix_feed_file() {
           f="$1"
           [ -f "$f" ] || return 0
-          [ -f "${f}.bak" ] || cp -a "$f" "${f}.bak"
+          bak_dir="$(dirname "$f")"
+          case "$bak_dir" in
+            */repositories.d) bak_file="$(dirname "$bak_dir")/$(basename "$f").bak" ;;
+            *)                bak_file="${f}.bak" ;;
+          esac
+          [ -f "$bak_file" ] || cp -a "$f" "$bak_file"
           sed -i \
             -e '/\/passwall_packages\//d' \
             -e '/\/passwall\//d' \
@@ -970,7 +990,7 @@ jobs:
                 $0 == p {found=1}
                 found {print "  -> " $0}
                 found && /^$/ {exit}
-              ' tmp/.packageinfo | head -n 15)
+              ' tmp/.packageinfo | head -n 15 || true)
               if [ -n "$info" ]; then
                 echo "$info"
               else
@@ -979,8 +999,8 @@ jobs:
             fi
             if [ -f tmp/.config-package.in ]; then
               echo "  -> tmp/.config-package.in 真实 Kconfig 定义："
-              grep -n -B 3 -A 20 -E "^[[:space:]]*config PACKAGE_${pkg_name}$" tmp/.config-package.in \
-                | sed 's/^/  -> /' || echo "  -> 未在 tmp/.config-package.in 中找到 config PACKAGE_${pkg_name}"
+              (grep -n -B 3 -A 20 -E "^[[:space:]]*config PACKAGE_${pkg_name}$" tmp/.config-package.in \
+                | sed 's/^/  -> /') || echo "  -> 未在 tmp/.config-package.in 中找到 config PACKAGE_${pkg_name}"
             fi
             FAIL_COUNT=$((FAIL_COUNT + 1))
           fi
@@ -1111,11 +1131,11 @@ jobs:
         fi
 
         echo ">>> 全部强校验通过！关键组件清单："
-        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|xz-utils|tar|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort
-        echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config)"
+        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|xz-utils|tar|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort || true
+        echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config || true)"
 
         make download -j$(nproc) || true
-        find dl -maxdepth 1 -type f ! -name '*.dl' -size -1024c -exec rm -f {} \;
+        find dl -maxdepth 1 -type f ! -name '*.dl' ! -name '.*' -size -1024c -exec rm -f {} \;
         make download -j$(nproc) || make download -j1 V=s
 
     - name: 纯净全量编译固件
@@ -1139,9 +1159,9 @@ jobs:
         cp bin/targets/ramips/mt7621/sha256sums output/ 2>/dev/null || true
         cp bin/targets/ramips/mt7621/profiles.json output/ 2>/dev/null || true
         cp .config output/config.seed
-        grep '^CONFIG_PACKAGE_kmod-.*=y$' .config | sort > output/installed-kmods.txt
+        grep '^CONFIG_PACKAGE_kmod-.*=y$' .config | sort > output/installed-kmods.txt || true
 
-        BIN_FILE=$(ls output/*360t6gs*-sysupgrade.bin 2>/dev/null | head -n 1)
+        BIN_FILE=$(ls output/*360t6gs*-sysupgrade.bin 2>/dev/null | head -n 1 || true)
         [ -s "$BIN_FILE" ] || { echo "错误：未生成有效的 360t6gs sysupgrade.bin 固件！"; exit 1; }
 
         if [ -f "output/sha256sums" ] && grep -q "360t6gs" output/sha256sums; then
@@ -1151,19 +1171,19 @@ jobs:
         get_pkg_ver() {
           mk="$1"
           [ -n "$mk" ] && [ -f "$mk" ] || { echo "unknown"; return; }
-          v=$(sed -nE 's/^(PKG_VERSION|LUCI_PKG_VERSION)[[:space:]]*:=[[:space:]]*([^[:space:]]+).*/\2/p' "$mk" | head -n 1)
+          v=$(sed -nE 's/^(PKG_VERSION|LUCI_PKG_VERSION)[[:space:]]*:=[[:space:]]*([^[:space:]]+).*/\2/p' "$mk" | head -n 1 || true)
           [ -n "$v" ] && echo "$v" || echo "git-$(git -C "$(dirname "$mk")" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         }
 
-        PW_CORES=$(grep -E '^CONFIG_PACKAGE_(xray-core|hysteria|sing-box)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
-        WIFI_KMODS=$(grep -E '^CONFIG_PACKAGE_kmod-mt7915.*=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
+        PW_CORES=$(grep -E '^CONFIG_PACKAGE_(xray-core|hysteria|sing-box)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ' || true)
+        WIFI_KMODS=$(grep -E '^CONFIG_PACKAGE_kmod-mt7915.*=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ' || true)
         if [ "$INCLUDE_OPENVPN" = "true" ]; then
           VPN_LABEL="OpenVPN (openvpn-openssl + luci-app-openvpn + zh-cn | kmod-tun built-in)"
         else
           VPN_LABEL="Disabled"
         fi
         if [ "$INCLUDE_ISTORE" = "true" ]; then
-          ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1)
+          ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1 || true)
           ISTORE_VER=$(get_pkg_ver "$ISTORE_MK")
           STORE_LABEL="iStore (${ISTORE_VER}, USE_APK) [Note: Official iStore online repo mainly serves x86_64/aarch64; local .apk upload & ImmortalWrt apk feed work]"
         else
