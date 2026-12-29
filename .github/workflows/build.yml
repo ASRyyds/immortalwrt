@@ -793,11 +793,14 @@ jobs:
         fi
 
         if [ "$INCLUDE_ISTORE" = "true" ]; then
+          # 必须先开启 xz-utils 与 xz，满足 tar 与 luci-app-store 的 Kconfig 前置条件: !(PACKAGE_TAR_XZ) || PACKAGE_xz-utils
           printf '%s\n' \
+            'CONFIG_PACKAGE_xz-utils=y' \
+            'CONFIG_PACKAGE_xz=y' \
+            'CONFIG_PACKAGE_tar=y' \
             'CONFIG_PACKAGE_luci-compat=y' \
             'CONFIG_PACKAGE_luci-lua-runtime=y' \
             'CONFIG_PACKAGE_libuci-lua=y' \
-            'CONFIG_PACKAGE_tar=y' \
             'CONFIG_PACKAGE_mount-utils=y' \
             'CONFIG_PACKAGE_script-utils=y' \
             'CONFIG_PACKAGE_taskd=y' \
@@ -851,7 +854,7 @@ jobs:
         INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
-        # 1. 自动化解 dnsmasq / openvpn / upnp / argon-config / UPX 冲突
+        # 1. 自动化解 dnsmasq / openvpn / istore(xz-utils) / upnp / argon-config / UPX 冲突
         if grep -qx "CONFIG_PACKAGE_luci-app-passwall=y" .config && ! grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config; then
           echo "检测到 PassWall 已启用但未勾选 dnsmasq-full，自动切换为 dnsmasq-full"
           echo 'CONFIG_PACKAGE_dnsmasq-full=y' >> .config
@@ -877,7 +880,13 @@ jobs:
             .config
         fi
 
-        if [ "$INCLUDE_ISTORE" != "true" ]; then
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          # 兜底确保 xz-utils / xz / tar / luci-app-store 开启，避免被自定义配置或 menuconfig 误关
+          for s in CONFIG_PACKAGE_xz-utils CONFIG_PACKAGE_xz CONFIG_PACKAGE_tar CONFIG_PACKAGE_luci-app-store; do
+            sed -i "s/^# ${s} is not set$/${s}=y/" .config
+            grep -qx "${s}=y" .config || echo "${s}=y" >> .config
+          done
+        else
           sed -i \
             -e 's/^CONFIG_PACKAGE_luci-app-store=y$/# CONFIG_PACKAGE_luci-app-store is not set/' \
             -e 's/^CONFIG_PACKAGE_luci-i18n-store-zh-cn=y$/# CONFIG_PACKAGE_luci-i18n-store-zh-cn is not set/' \
@@ -923,14 +932,6 @@ jobs:
               echo "  -> tmp/.config-package.in 真实 Kconfig 定义："
               grep -n -B 3 -A 20 -E "^[[:space:]]*config PACKAGE_${pkg_name}$" tmp/.config-package.in \
                 | sed 's/^/  -> /' || echo "  -> 未在 tmp/.config-package.in 中找到 config PACKAGE_${pkg_name}"
-            fi
-            if [ "$pkg_name" = "luci-app-store" ]; then
-              echo "  -> 检查 luci-app-store 子依赖状态："
-              for d in curl tar libuci-lua mount-utils luci-lib-taskd luci-lua-runtime taskd luci-lib-xterm; do
-                cfg_line=$(grep -E "^#? ?CONFIG_PACKAGE_${d}(=| )" .config || echo '无记录')
-                in_pkg=$(grep -qx "Package: ${d}" tmp/.packageinfo 2>/dev/null && echo '已收录' || echo '未收录')
-                echo "  -> 子依赖 ${d}: [.packageinfo=${in_pkg}] [.config=${cfg_line}]"
-              done
             fi
             FAIL_COUNT=$((FAIL_COUNT + 1))
           fi
@@ -991,6 +992,8 @@ jobs:
 
         # 可选 iStore 强校验
         if [ "$INCLUDE_ISTORE" = "true" ]; then
+          require_pkg "CONFIG_PACKAGE_xz-utils" "iStore 前置依赖 xz-utils"
+          require_pkg "CONFIG_PACKAGE_tar" "iStore 前置依赖 tar"
           require_pkg "CONFIG_PACKAGE_luci-app-store" "iStore 商店本体"
           require_pkg "CONFIG_PACKAGE_luci-lib-taskd" "iStore 任务库"
           require_pkg "CONFIG_PACKAGE_taskd" "iStore 任务守护进程"
@@ -1059,7 +1062,7 @@ jobs:
         fi
 
         echo ">>> 全部强校验通过！关键组件清单："
-        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort
+        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|xz-utils|tar|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort
         echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config)"
 
         make download -j$(nproc) || true
