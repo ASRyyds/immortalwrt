@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 (360 T6GS PassWall + Optional OpenVPN/iStore + Cool Theme)
+name: Build ImmortalWrt 25.12 (360 T6GS Optimal PassWall + Stealth + Cool Theme)
 
 on:
   workflow_dispatch:
@@ -148,7 +148,7 @@ jobs:
         ref: openwrt-25.12
         fetch-depth: 1
 
-    - name: 前置检查 360 T6GS 设备定义与闪存布局（Fail-Fast）
+    - name: 前置检查 360 T6GS 设备定义、闪存布局与 25.12.7 安全基线（Fail-Fast）
       run: |
         MK_FILE="target/linux/ramips/image/mt7621.mk"
         DTS_FILE="target/linux/ramips/dts/mt7621_qihoo_360t6gs.dts"
@@ -172,6 +172,19 @@ jobs:
         if [ -n "$IMG_MB" ] && [ "$IMG_MB" -le 16 ]; then
           echo "错误：检测到 IMAGE_SIZE=${IMG_MB}m（疑似 16MB SPI-NOR 布局），无法容纳 PassWall + Geodata + 全套 kmods！请使用 128MB NAND/UBI 设备树。"
           exit 1
+        fi
+
+        # 2026-12-21 OpenWrt 25.12.7 核心组件安全基线审计
+        UHTTPD_VER=$(sed -nE 's/^PKG_SOURCE_DATE:=[[:space:]]*([^[:space:]]+).*/\1/p' package/network/services/uhttpd/Makefile 2>/dev/null | head -n 1 || true)
+        DROPBEAR_VER=$(sed -nE 's/^PKG_VERSION:=[[:space:]]*([^[:space:]]+).*/\1/p' package/network/services/dropbear/Makefile 2>/dev/null | head -n 1 || true)
+        DNSMASQ_VER=$(sed -nE 's/^PKG_VERSION:=[[:space:]]*([^[:space:]]+).*/\1/p' package/network/services/dnsmasq/Makefile 2>/dev/null | head -n 1 || true)
+        ODHCPD_VER=$(sed -nE 's/^PKG_SOURCE_DATE:=[[:space:]]*([^[:space:]]+).*/\1/p' package/network/services/odhcpd/Makefile 2>/dev/null | head -n 1 || true)
+        echo ">>> 安全组件基线检查：uhttpd=${UHTTPD_VER:-unknown} | dropbear=${DROPBEAR_VER:-unknown} | dnsmasq=${DNSMASQ_VER:-unknown} | odhcpd=${ODHCPD_VER:-unknown}"
+        if [ -n "$UHTTPD_VER" ] && [ "$UHTTPD_VER" \< "2026-12-15" ]; then
+          echo "警告：当前仓库 uhttpd (${UHTTPD_VER}) 早于 25.12.7 修复期 (2026-12-21)，建议同步上游 openwrt-25.12 最新提交以修复 /ubus 高危漏洞！"
+        fi
+        if [ -n "$DROPBEAR_VER" ] && [ "$DROPBEAR_VER" \< "2026.95" ]; then
+          echo "警告：当前仓库 dropbear (${DROPBEAR_VER}) 低于 2026.95 (CVE-2026-146431)，建议同步上游提交；本固件已锁定仅 LAN 监听缓解风险。"
         fi
 
     - name: 安装纯净编译依赖
@@ -488,7 +501,7 @@ jobs:
           echo "提示：Aurora 主题刷机后如需将其设为登录/后台背景，请在 系统 -> Aurora Config 中上传或引用该路径。"
         fi
 
-    - name: 注入 360 T6GS 性能调优、默认主题锁定、IPv6 DNS 隔离与软件源修复脚本
+    - name: 注入 360 T6GS 满血性能调优、抗断流服务、双栈隐匿与安全加固脚本
       env:
         LAN_IP: ${{ github.event.inputs.lan_ip }}
         APK_MIRROR: ${{ github.event.inputs.apk_mirror }}
@@ -498,14 +511,68 @@ jobs:
       run: |
         rm -rf \
           files/etc/nikki \
+          files/etc/init.d/t6gs-tune \
           files/etc/uci-defaults/99-t6gs-optimize \
           files/etc/uci-defaults/99-zzz-t6gs-optimize \
           files/etc/uci-defaults/zzz-99-t6gs-optimize \
           files/etc/uci-defaults/zzzz-99-t6gs-optimize \
           files/etc/sysctl.d/99-t6gs-optimize.conf \
           files/etc/nftables.d/99-ttl-mask.nft
-        mkdir -p files/etc/uci-defaults files/etc/sysctl.d
+        mkdir -p files/etc/init.d files/etc/uci-defaults files/etc/sysctl.d
 
+        # A. 独立开机调优服务（START=95，避开 S10boot 阶段 MT7915e 异步探测与网口未 UP 的竞态）
+        cat << 'EOF' > files/etc/init.d/t6gs-tune
+        #!/bin/sh /etc/rc.common
+
+        START=95
+        STOP=10
+
+        start() {
+          # 1. 关闭 MT7530 有线口 802.3az EEE 节能，杜绝千兆口偶发微断流
+          if command -v ethtool >/dev/null 2>&1; then
+            for path in /sys/class/net/*; do
+              dev="${path##*/}"
+              case "$dev" in
+                wan|lan*|eth*)
+                  ethtool --set-eee "$dev" eee off >/dev/null 2>&1 || true
+                  ;;
+              esac
+            done
+          fi
+
+          # 2. 一次性 MT7915e Wi-Fi 6 满血防断流调优（仅对尚未配置 country 的新射频生效，不覆盖用户自定义设置）
+          if [ ! -f /etc/t6gs-wifi-init.done ]; then
+            [ ! -f /etc/config/wireless ] && [ -x /sbin/wifi ] && /sbin/wifi config >/dev/null 2>&1 || true
+            if [ -f /etc/config/wireless ]; then
+              radios=$(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')
+              if [ -n "$radios" ]; then
+                changed=0
+                for radio in $radios; do
+                  if [ -z "$(uci -q get "wireless.${radio}.country")" ]; then
+                    uci set "wireless.${radio}.country=CN"
+                    uci set "wireless.${radio}.cell_density=0"
+                    band=$(uci -q get "wireless.${radio}.band")
+                    case "$band" in
+                      5g) uci set "wireless.${radio}.htmode=HE80" ;;
+                      2g) uci set "wireless.${radio}.htmode=HE20" ;;
+                    esac
+                    changed=1
+                  fi
+                done
+                if [ "$changed" = "1" ]; then
+                  uci commit wireless
+                  [ -x /sbin/wifi ] && /sbin/wifi reload >/dev/null 2>&1 || true
+                fi
+                touch /etc/t6gs-wifi-init.done
+              fi
+            fi
+          fi
+        }
+        EOF
+        chmod 755 files/etc/init.d/t6gs-tune
+        sh -n files/etc/init.d/t6gs-tune
+
+        # B. 首次开机全自动配置脚本
         printf "#!/bin/sh\nLAN_IP='%s'\nAPK_MIRROR='%s'\nWAN_HOSTNAME='%s'\nWAN_TTL='%s'\nTHEME_CHOICE='%s'\n" \
           "$(echo "$LAN_IP" | tr -d "[:space:]'")" \
           "$(echo "$APK_MIRROR" | tr -d "[:space:]'")" \
@@ -522,7 +589,7 @@ jobs:
           uci add_list "network.lan.ipaddr=${LAN_IP}/24"
         fi
 
-        # 2. 校园网隐私加固：伪装 WAN DHCP 主机名；开启 wan6 供 IPv6/P2P 直连但屏蔽校园网 IPv6 DNS
+        # 2. 校园网隐匿加固：伪装 WAN 主机名；开启 wan6 供 IPv6/P2P 直连但屏蔽校园网 IPv6 DNS
         if uci -q get network.wan >/dev/null; then
           uci set "network.wan.hostname=${WAN_HOSTNAME}"
         fi
@@ -531,24 +598,62 @@ jobs:
           uci set network.wan6.disabled='0'
           uci set network.wan6.peerdns='0'
         fi
+
+        # 3. MT7621 (2C4T) 全潜力软转发：packet_steering='2'(全4核) + steering_flows='128'(RFS 流表防跨核乱序)
+        if uci -q get network.globals >/dev/null; then
+          uci set network.globals.packet_steering='2'
+          uci set network.globals.steering_flows='128'
+        fi
         uci commit network
 
+        # 4. 系统主机名与统一可信 NTP 服务（ZRAM 保留 25.12 内核原生 lzo-rle，避免 6.12 强设 lz4 报错）
         if uci -q get system.@system[0] >/dev/null; then
           uci set system.@system[0].hostname='LocalGateway'
-          # 仅当 zram0 自身明确支持 lz4 时启用，否则安全保留内核默认算法
-          if [ -r /sys/block/zram0/comp_algorithm ] && grep -qw 'lz4' /sys/block/zram0/comp_algorithm; then
-            uci set system.@system[0].zram_comp_algo='lz4'
-          fi
-          uci commit system
+        fi
+        if uci -q get system.ntp >/dev/null; then
+          uci set system.ntp.enabled='1'
+          uci set system.ntp.enable_server='1'
+          uci -q delete system.ntp.server
+          uci add_list system.ntp.server='ntp.aliyun.com'
+          uci add_list system.ntp.server='time1.cloud.tencent.com'
+          uci add_list system.ntp.server='cn.pool.ntp.org'
+          uci add_list system.ntp.server='ntp.ntsc.ac.cn'
+        fi
+        uci commit system
+
+        # 5. 安全加固：Dropbear / TTYD 仅监听 LAN；uHTTPd 启用 RFC1918 过滤；兜底禁用 UPnP
+        if uci -q get dropbear.@dropbear[0] >/dev/null; then
+          uci set dropbear.@dropbear[0].Interface='lan'
+          uci set dropbear.@dropbear[0].GatewayPorts='off'
+          uci commit dropbear
         fi
 
-        # 兜底关闭 miniupnpd（防止外部自定义 config/.config 残留）
+        if uci -q get ttyd.@ttyd[0] >/dev/null; then
+          uci set ttyd.@ttyd[0].interface='@lan'
+          uci commit ttyd
+        fi
+
+        if uci -q get uhttpd.main >/dev/null; then
+          uci set uhttpd.main.rfc1918_filter='1'
+          uci commit uhttpd
+        fi
+
         if [ -x /etc/init.d/miniupnpd ]; then
           /etc/init.d/miniupnpd disable
           /etc/init.d/miniupnpd stop >/dev/null 2>&1 || true
         fi
 
-        # 3. 锁定所选炫酷主题为系统默认（精准行尾匹配避免重复注册，保留 bootstrap 兜底）
+        # 6. Dnsmasq 提速与防外部滥用加固（4096 缓存 + 仅响应本机局域网查询）
+        if uci -q get dhcp.@dnsmasq[0] >/dev/null; then
+          uci set dhcp.@dnsmasq[0].localservice='1'
+          uci set dhcp.@dnsmasq[0].rebind_protection='1'
+          uci set dhcp.@dnsmasq[0].rebind_localhost='1'
+          uci set dhcp.@dnsmasq[0].cachesize='4096'
+          uci set dhcp.@dnsmasq[0].dnsforwardmax='300'
+          uci commit dhcp
+        fi
+
+        # 7. 锁定所选炫酷主题为系统默认（精准行尾匹配避免重复注册，保留 bootstrap 兜底）
         case "$THEME_CHOICE" in
           kucat)    THEME_DIR="kucat";  THEME_KEY="KuCat" ;;
           aurora)   THEME_DIR="aurora"; THEME_KEY="Aurora" ;;
@@ -562,7 +667,7 @@ jobs:
           uci commit luci
         fi
 
-        # 4. 固定 WAN 出站 TTL/HopLimit（仅匹配 wan/pppoe-wan，不影响 OpenVPN tun0；排除 IGMP、组播/广播、ICMPv6；避免匿名否定区间集）
+        # 8. 固定 WAN 出站 TTL/HopLimit（仅匹配 wan/pppoe-wan，不影响 OpenVPN tun0；排除 IGMP、组播/广播、ICMPv6）
         WAN_DEV=$(uci -q get network.wan.device | tr -d '[:space:]"')
         [ -z "$WAN_DEV" ] && WAN_DEV="wan"
         if [ "$WAN_DEV" = "pppoe-wan" ]; then
@@ -574,47 +679,48 @@ jobs:
         printf 'chain mangle_postrouting_ttl {\n\ttype filter hook postrouting priority mangle; policy accept;\n\toifname %s meta nfproto ipv4 ip protocol != igmp ip daddr != 224.0.0.0/4 ip daddr != 255.255.255.255 ip ttl set %s\n\toifname %s meta nfproto ipv6 meta l4proto != ipv6-icmp ip6 daddr != ff00::/8 ip6 hoplimit set %s\n}\n' \
           "$WAN_MATCH" "$WAN_TTL" "$WAN_MATCH" "$WAN_TTL" > /etc/nftables.d/99-ttl-mask.nft
 
-        # 5. 防火墙：开启 IPv4 FullCone NAT；关闭软硬件流卸载，确保 PassWall 透明代理不漏流
+        # 9. 防火墙隐匿与代理安全：FullCone + SYN Flood 防护 + 禁流卸载保分流与 TTL + WAN 全 DROP + 双栈劫持 LAN NTP
         if uci -q get firewall.@defaults[0] >/dev/null; then
+          uci set firewall.@defaults[0].synflood_protect='1'
           uci set firewall.@defaults[0].flow_offloading='0'
           uci set firewall.@defaults[0].flow_offloading_hw='0'
           uci set firewall.@defaults[0].fullcone='1'
-          uci commit firewall
+        fi
+        for z in $(uci show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.=]*\)\.name='wan'$/\1/p"); do
+          uci set "firewall.${z}.input=DROP"
+          uci set "firewall.${z}.forward=DROP"
+          uci set "firewall.${z}.mtu_fix=1"
+        done
+        for r in $(uci show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.=]*\)\.name='Allow-Ping'$/\1/p"); do
+          uci set "firewall.${r}.enabled=0"
+        done
+        if ! uci -q get firewall.intercept_ntp >/dev/null; then
+          uci set firewall.intercept_ntp='redirect'
+          uci set firewall.intercept_ntp.name='Intercept-LAN-NTP'
+          uci set firewall.intercept_ntp.src='lan'
+          uci set firewall.intercept_ntp.proto='udp'
+          uci set firewall.intercept_ntp.src_dport='123'
+          uci set firewall.intercept_ntp.dest_port='123'
+          uci set firewall.intercept_ntp.family='any'
+          uci set firewall.intercept_ntp.reflection='0'
+          uci set firewall.intercept_ntp.target='DNAT'
+          uci set firewall.intercept_ntp.enabled='1'
+        fi
+        uci commit firewall
+
+        # 10. 启用抗断流有线口与首次 Wi-Fi 6 自动调优服务
+        if [ -x /etc/init.d/t6gs-tune ]; then
+          /etc/init.d/t6gs-tune enable
         fi
 
-        # 6. MT7621 (2C4T) 优化：开启稳态数据包导向；预装 irqbalance 但默认关闭避免 SMT 中断抖动与内存占用
-        if uci -q get network.globals >/dev/null; then
-          uci set network.globals.packet_steering='1'
-          uci commit network
-        fi
-        if uci -q get irqbalance.irqbalance >/dev/null; then
-          uci set irqbalance.irqbalance.enabled='0'
-          uci commit irqbalance
-        fi
-        if [ -x /etc/init.d/irqbalance ]; then
-          /etc/init.d/irqbalance disable
-          /etc/init.d/irqbalance stop >/dev/null 2>&1 || true
-        fi
-
-        # 7. 无线国家码预设为 CN（解锁 5GHz 149-165 高频信道，保持默认开关状态）
-        if [ ! -f /etc/config/wireless ] && [ -x /sbin/wifi ]; then
-          /sbin/wifi config >/dev/null 2>&1 || true
-        fi
-        if [ -f /etc/config/wireless ]; then
-          for radio in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
-            uci set "wireless.${radio}.country=CN"
-          done
-          uci commit wireless
-        fi
-
-        # 8. 确认 PassWall 规则目录指向离线预置路径 /usr/share/v2ray/
+        # 11. 确认 PassWall 规则目录指向离线预置路径 /usr/share/v2ray/
         if [ -f /etc/config/passwall ] && uci -q get passwall.@global_rules[0] >/dev/null; then
           [ -z "$(uci -q get passwall.@global_rules[0].v2ray_location_asset)" ] && \
             uci set passwall.@global_rules[0].v2ray_location_asset='/usr/share/v2ray/'
           uci commit passwall
         fi
 
-        # 9. 修复自编译 25.12 官方源更新 404 报错（备份放于上级目录，保持 repositories.d 纯净）
+        # 12. 修复自编译 25.12 官方源更新 404 报错（备份放于上级目录，保持 repositories.d 纯净）
         fix_feed_file() {
           f="$1"
           [ -f "$f" ] || return 0
@@ -658,17 +764,27 @@ jobs:
         chmod 755 files/etc/uci-defaults/zzzz-99-t6gs-optimize
         sh -n files/etc/uci-defaults/zzzz-99-t6gs-optimize
 
+        # C. 内核网络栈、防断流内存水位与协议栈安全加固
         cat << 'EOF' > files/etc/sysctl.d/99-t6gs-optimize.conf
-        # 抗缓冲膨胀 + BBR 拥塞控制 + TCP Fast Open
+        # 1. 抗缓冲膨胀 + BBR + TCP Fast Open + 防隧道 MTU 黑洞与空闲降速
         net.core.default_qdisc=fq_codel
         net.ipv4.tcp_congestion_control=bbr
         net.ipv4.tcp_fastopen=3
+        net.ipv4.tcp_mtu_probing=1
+        net.ipv4.tcp_slow_start_after_idle=0
+        net.ipv4.tcp_keepalive_time=600
+        net.ipv4.tcp_keepalive_intvl=30
+        net.ipv4.tcp_keepalive_probes=5
 
-        # 适度的千兆套接字缓冲区上限（避免 256MB 内存被大缓冲挤爆）
+        # 2. MT7621 软转发队列与千兆/Wi-Fi 6 吞吐优化（严控 256MB 内存安全上限）
+        net.core.netdev_max_backlog=2048
+        net.core.netdev_budget=600
         net.core.rmem_max=2097152
         net.core.wmem_max=2097152
+        net.ipv4.tcp_rmem=4096 131072 2097152
+        net.ipv4.tcp_wmem=4096 65536 2097152
 
-        # 256MB 内存连接追踪甜点值 + 加快僵尸/短连接回收
+        # 3. 256MB 内存连接追踪甜点值 + 加快僵尸/短连接回收
         net.netfilter.nf_conntrack_max=32768
         net.netfilter.nf_conntrack_tcp_timeout_established=7200
         net.netfilter.nf_conntrack_tcp_timeout_fin_wait=30
@@ -677,12 +793,24 @@ jobs:
         net.netfilter.nf_conntrack_udp_timeout=30
         net.netfilter.nf_conntrack_udp_timeout_stream=120
 
-        # 配合 ZRAM 的回收策略 + 16MB DMA 应急保留内存防 Wi-Fi 6 高并发瞬时断流
+        # 4. 协议栈基础安全加固（防 SYN Flood 与 ICMP 路由重定向伪造，不影响 IPv6 RA）
+        net.ipv4.tcp_syncookies=1
+        net.ipv4.conf.all.accept_redirects=0
+        net.ipv4.conf.default.accept_redirects=0
+        net.ipv4.conf.all.send_redirects=0
+        net.ipv4.conf.default.send_redirects=0
+        net.ipv6.conf.all.accept_redirects=0
+        net.ipv6.conf.default.accept_redirects=0
+
+        # 5. MT7621 + MT7915e Wi-Fi 6 防断流内存水位与异常自动恢复
         vm.swappiness=80
         vm.min_free_kbytes=16384
+        vm.watermark_scale_factor=150
+        vm.vfs_cache_pressure=120
+        kernel.panic=10
         EOF
 
-    - name: 校验 360 T6GS 并生成配置（PassWall + 可选 OpenVPN/iStore + 炫酷主题 + 全套高频内核模块）
+    - name: 校验 360 T6GS 并生成配置（PassWall + SQM + 可选 OpenVPN/iStore + 炫酷主题 + 全套高频内核模块）
       env:
         THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
         PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
@@ -742,8 +870,8 @@ jobs:
           'CONFIG_PACKAGE_kmod-crypto-aes=y' \
           'CONFIG_PACKAGE_kmod-crypto-gcm=y' \
           'CONFIG_PACKAGE_kmod-crypto-chacha20poly1305=y' \
-          'CONFIG_PACKAGE_kmod-zram=y' \
-          'CONFIG_PACKAGE_kmod-lib-lz4=y' > /tmp/t6gs-kmods.conf
+          '# CONFIG_PACKAGE_kmod-crypto-hw-eip93 is not set' \
+          'CONFIG_PACKAGE_kmod-zram=y' > /tmp/t6gs-kmods.conf
 
         if [ -f "config/.config" ]; then
           echo "提示：检测到仓库存在 config/.config，将优先加载自定义配置（如需全新默认配置请先删除仓库里的 config/.config）"
@@ -766,16 +894,18 @@ jobs:
             '# CONFIG_PACKAGE_luci-app-upnp is not set' \
             '# CONFIG_PACKAGE_miniupnpd is not set' \
             '# CONFIG_PACKAGE_miniupnpd-nftables is not set' \
+            '# CONFIG_PACKAGE_kmod-crypto-hw-eip93 is not set' \
+            '# CONFIG_PACKAGE_irqbalance is not set' \
+            '# CONFIG_PACKAGE_luci-app-irqbalance is not set' \
             'CONFIG_PACKAGE_ca-bundle=y' \
             'CONFIG_PACKAGE_curl=y' \
             'CONFIG_PACKAGE_ip-full=y' \
             'CONFIG_PACKAGE_kmod-tun=y' \
             'CONFIG_PACKAGE_zram-swap=y' \
-            'CONFIG_PACKAGE_kmod-lib-lz4=y' \
+            'CONFIG_PACKAGE_luci-app-sqm=y' \
+            'CONFIG_PACKAGE_luci-i18n-sqm-zh-cn=y' \
             'CONFIG_PACKAGE_luci-app-ramfree=y' \
             'CONFIG_PACKAGE_luci-i18n-ramfree-zh-cn=y' \
-            'CONFIG_PACKAGE_luci-app-irqbalance=y' \
-            'CONFIG_PACKAGE_luci-i18n-irqbalance-zh-cn=y' \
             'CONFIG_PACKAGE_luci-app-ttyd=y' \
             'CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y' \
             'CONFIG_PACKAGE_htop=y' \
@@ -923,7 +1053,7 @@ jobs:
         INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
-        # 1. 自动化解 dnsmasq / openvpn / istore(xz-utils) / upnp / argon-config / UPX 冲突
+        # 1. 自动化解 dnsmasq / openvpn / istore(xz-utils) / upnp / eip93 / argon-config / UPX 冲突
         if grep -qx "CONFIG_PACKAGE_luci-app-passwall=y" .config && ! grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config; then
           echo "检测到 PassWall 已启用但未勾选 dnsmasq-full，自动切换为 dnsmasq-full"
           echo 'CONFIG_PACKAGE_dnsmasq-full=y' >> .config
@@ -967,6 +1097,7 @@ jobs:
           -e 's/^CONFIG_PACKAGE_miniupnpd=y$/# CONFIG_PACKAGE_miniupnpd is not set/' \
           -e 's/^CONFIG_PACKAGE_miniupnpd-nftables=y$/# CONFIG_PACKAGE_miniupnpd-nftables is not set/' \
           -e 's/^CONFIG_PACKAGE_miniupnpd-iptables=y$/# CONFIG_PACKAGE_miniupnpd-iptables is not set/' \
+          -e 's/^CONFIG_PACKAGE_kmod-crypto-hw-eip93=y$/# CONFIG_PACKAGE_kmod-crypto-hw-eip93 is not set/' \
           -e 's/^CONFIG_PACKAGE_luci-app-argon-config=y$/# CONFIG_PACKAGE_luci-app-argon-config is not set/' \
           -e 's/^CONFIG_PACKAGE_luci-app-openvpn-server=y$/# CONFIG_PACKAGE_luci-app-openvpn-server is not set/' \
           -e 's/^CONFIG_XRAY_CORE_COMPRESS_UPX=y$/# CONFIG_XRAY_CORE_COMPRESS_UPX is not set/' \
@@ -1022,11 +1153,13 @@ jobs:
         require_pkg "CONFIG_PACKAGE_luci-theme-bootstrap" "兜底 bootstrap 主题"
         require_pkg "CONFIG_PACKAGE_uhttpd" "Web 服务 uhttpd"
         require_pkg "CONFIG_PACKAGE_dnsmasq-full" "dnsmasq-full"
+        require_pkg "CONFIG_PACKAGE_ethtool" "网卡抗断流调优依赖 ethtool"
         forbid_pkg  "CONFIG_PACKAGE_dnsmasq" "与 dnsmasq-full 冲突"
         forbid_pkg  "CONFIG_PACKAGE_luci-app-upnp" "隐私策略禁止 UPnP"
         forbid_pkg  "CONFIG_PACKAGE_miniupnpd" "隐私策略禁止 miniupnpd"
         forbid_pkg  "CONFIG_PACKAGE_miniupnpd-nftables" "隐私策略禁止 miniupnpd-nftables"
         forbid_pkg  "CONFIG_PACKAGE_miniupnpd-iptables" "隐私策略禁止 miniupnpd-iptables"
+        forbid_pkg  "CONFIG_PACKAGE_kmod-crypto-hw-eip93" "MT7621 EIP-93 硬件加密存在内核不稳定风险"
         forbid_pkg  "CONFIG_PACKAGE_luci-app-openvpn-server" "25.12 上会与 openvpn-openssl 冲突覆盖 etc/config/openvpn"
 
         # 360 T6GS Wi-Fi 6 驱动提醒
@@ -1074,6 +1207,7 @@ jobs:
         if [ ! -f "config/.config" ]; then
           for req_pkg in \
             CONFIG_PACKAGE_luci-app-passwall \
+            CONFIG_PACKAGE_luci-app-sqm \
             CONFIG_PACKAGE_firewall4 \
             CONFIG_PACKAGE_kmod-nft-core \
             CONFIG_PACKAGE_kmod-nft-nat \
@@ -1085,7 +1219,7 @@ jobs:
             CONFIG_PACKAGE_v2ray-geoip \
             CONFIG_PACKAGE_v2ray-geosite \
             CONFIG_PACKAGE_tcping; do
-            require_pkg "$req_pkg" "PassWall 组件"
+            require_pkg "$req_pkg" "核心组件"
           done
 
           if ! grep -qE '^CONFIG_PACKAGE_nftables(-json|-nojson)?=y$' .config; then
@@ -1131,7 +1265,7 @@ jobs:
         fi
 
         echo ">>> 全部强校验通过！关键组件清单："
-        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|xz-utils|tar|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort || true
+        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|luci-app-sqm|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|xz-utils|tar|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort || true
         echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config || true)"
 
         make download -j$(nproc) || true
@@ -1171,12 +1305,17 @@ jobs:
         get_pkg_ver() {
           mk="$1"
           [ -n "$mk" ] && [ -f "$mk" ] || { echo "unknown"; return; }
-          v=$(sed -nE 's/^(PKG_VERSION|LUCI_PKG_VERSION)[[:space:]]*:=[[:space:]]*([^[:space:]]+).*/\2/p' "$mk" | head -n 1 || true)
+          v=$(sed -nE 's/^(PKG_VERSION|LUCI_PKG_VERSION|PKG_SOURCE_DATE)[[:space:]]*:=[[:space:]]*([^[:space:]]+).*/\2/p' "$mk" | head -n 1 || true)
           [ -n "$v" ] && echo "$v" || echo "git-$(git -C "$(dirname "$mk")" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         }
 
         PW_CORES=$(grep -E '^CONFIG_PACKAGE_(xray-core|hysteria|sing-box)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ' || true)
         WIFI_KMODS=$(grep -E '^CONFIG_PACKAGE_kmod-mt7915.*=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ' || true)
+        UHTTPD_VER=$(get_pkg_ver package/network/services/uhttpd/Makefile)
+        DROPBEAR_VER=$(get_pkg_ver package/network/services/dropbear/Makefile)
+        DNSMASQ_VER=$(get_pkg_ver package/network/services/dnsmasq/Makefile)
+        ODHCPD_VER=$(get_pkg_ver package/network/services/odhcpd/Makefile)
+
         if [ "$INCLUDE_OPENVPN" = "true" ]; then
           VPN_LABEL="OpenVPN (openvpn-openssl + luci-app-openvpn + zh-cn | kmod-tun built-in)"
         else
@@ -1203,13 +1342,15 @@ jobs:
           echo "Default LAN IP: ${LAN_IP}/24"
           echo "Default Theme: ${THEME_LABEL} (Fallback: bootstrap)"
           echo "Proxy Suite: PassWall (Backend: fw4/nftables | Cores: ${PW_CORES:-custom} | GeoIP + GeoSite + Geoview + ChinaDNS-NG)"
+          echo "QoS / Anti-Bufferbloat: luci-app-sqm + CAKE (Pre-installed, Off by Default)"
           echo "VPN: ${VPN_LABEL}"
           echo "App Store: ${STORE_LABEL}"
-          echo "Wi-Fi 6 Drivers: ${WIFI_KMODS:-check mt7621.mk}"
+          echo "Wi-Fi 6 Drivers: ${WIFI_KMODS:-check mt7621.mk} (Init-Once @ START=95: CN | 5G=HE80 | 2.4G=HE20 | cell_density=0)"
           echo "Full Kmods Built-in: ${INJECT_FULL_KMODS} (Total: $(wc -l < output/installed-kmods.txt))"
-          echo "Tuning: BBR+fq_codel | FullCone=1 | FlowOffload=0 | PacketSteering=1 | IRQBalance=0(Installed) | ZRAM=lz4(AutoFallback) | Conntrack=32768 | MinFree=16MB"
+          echo "Performance & Stability: PacketSteering=2(4T)+RFS(128) | BBR+fq_codel | MTU-Probe=1 | SlowStartIdle=0 | EEE=Off | FullCone=1 | FlowOffload=0 | ZRAM=lzo-rle(Native) | Conntrack=32768 | MinFree=16MB | Watermark=150 | PanicReboot=10s"
+          echo "Security Audit: uhttpd=${UHTTPD_VER} (RFC1918Filter=1) | dropbear=${DROPBEAR_VER} (LAN-Only) | ttyd(LAN-Only) | dnsmasq=${DNSMASQ_VER} (LocalOnly, Cache=4096) | odhcpd=${ODHCPD_VER} | SynFlood=1 | WAN=DROP(NoPing)"
+          echo "Stealth Hardening: UPnP=Removed | WAN6=Enabled(NoPeerDNS) | WAN_Hostname=${WAN_HOSTNAME} | WAN_TTL=${WAN_TTL} | DualStack-LAN-NTP-Intercept=Enabled"
           echo "APK Mirror Policy: ${APK_MIRROR}"
-          echo "Privacy Hardening: UPnP=Removed | WAN6=Enabled(NoPeerDNS) | WAN_Hostname=${WAN_HOSTNAME} | WAN_TTL=${WAN_TTL}"
           echo ""
           echo "=== Files ==="
           ls -lh output/*360t6gs*
@@ -1220,7 +1361,7 @@ jobs:
     - name: 上传 Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: immortalwrt-25.12-360t6gs-pw-${{ github.event.inputs.theme_choice }}-${{ github.run_number }}
+        name: immortalwrt-25.12-360t6gs-opt-${{ github.event.inputs.theme_choice }}-${{ github.run_number }}
         path: output/
         retention-days: 30
         if-no-files-found: error
@@ -1229,8 +1370,8 @@ jobs:
       if: github.event.inputs.release == 'true' && success()
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: immortalwrt-25.12-360t6gs-pw-b${{ github.run_number }}
-        name: ImmortalWrt 25.12 PassWall + ${{ github.event.inputs.theme_choice }} for 360 T6GS (Build ${{ github.run_number }})
+        tag_name: immortalwrt-25.12-360t6gs-opt-b${{ github.run_number }}
+        name: ImmortalWrt 25.12 Optimal PassWall + ${{ github.event.inputs.theme_choice }} for 360 T6GS (Build ${{ github.run_number }})
         body_path: output/BUILD_INFO.txt
         files: output/*
       env:
