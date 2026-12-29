@@ -1,4 +1,4 @@
-name: Build ImmortalWrt 25.12 (360 T6GS PassWall + Cool Theme)
+name: Build ImmortalWrt 25.12 (360 T6GS PassWall + Optional OpenVPN/iStore + Cool Theme)
 
 on:
   workflow_dispatch:
@@ -27,6 +27,22 @@ on:
           - 'xray_hysteria'
           - 'xray_singbox'
           - 'xray_hysteria_singbox'
+      include_openvpn:
+        description: '预装 OpenVPN（openvpn-openssl + luci-app-openvpn + 中文包）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      include_istore:
+        description: '预装 iStore 商店（适配 25.12 apk，mipsel 官方在线源有限，支持离线 .apk）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
       inject_full_kmods:
         description: '内置全套高频路由内核模块（解决商店装插件报内核限制）'
         required: true
@@ -167,9 +183,10 @@ jobs:
           protobuf-compiler golang-go zstd
         sudo apt-get clean
 
-    - name: 更新官方与 PassWall 源并拉取所选 25.12 炫酷主题源码
+    - name: 更新官方、PassWall 与可选 iStore 源并拉取所选 25.12 炫酷主题源码
       env:
         THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
+        INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
       run: |
         git config --global http.postBuffer 524288000
         git config --global http.lowSpeedLimit 1000
@@ -184,6 +201,9 @@ jobs:
 
         echo "src-git passwall_packages https://github.com/OpenWrt-Passwall/openwrt-passwall-packages.git" >> feeds.conf.default
         echo "src-git passwall https://github.com/OpenWrt-Passwall/openwrt-passwall.git" >> feeds.conf.default
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          echo "src-git istore https://github.com/linkease/istore.git;main" >> feeds.conf.default
+        fi
 
         update_ok=0
         for attempt in 1 2 3; do
@@ -208,6 +228,19 @@ jobs:
         if [ -f "feeds/packages/lang/golang/golang-version.mk" ]; then
           echo ">>> 官方 Go 工具链版本："
           grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH):=' feeds/packages/lang/golang/golang-version.mk || true
+        fi
+
+        # 若启用 iStore，检查其 Makefile 兼容性并输出关键版本信息
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1)
+          if [ -n "$ISTORE_MK" ]; then
+            sed -i 's#include ../../luci.mk#include $(TOPDIR)/feeds/luci/luci.mk#g' "$ISTORE_MK"
+            echo ">>> 检测到 iStore Makefile: ${ISTORE_MK}"
+            grep -E '^(PKG_VERSION|LUCI_DEPENDS|LUCI_EXTRA_DEPENDS|TARGET_CONFIGURE_OPTS.*USE_APK)' "$ISTORE_MK" || true
+          else
+            echo "错误：feeds/istore 中未找到 luci-app-store/Makefile！"
+            exit 1
+          fi
         fi
 
         clone_pkg() {
@@ -255,14 +288,44 @@ jobs:
 
         [ "$need_reindex" = "1" ] && ./scripts/feeds update -i
 
+        # 安装官方与 PassWall 包（先安装，避免后续按需补拉的 nas 源污染官方包）
+        ./scripts/feeds install -a
+        ./scripts/feeds install -a -f -p passwall_packages
+        ./scripts/feeds install -a -f -p passwall
+
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          ./scripts/feeds install -d y -p istore luci-app-store
+
+          # 按需探测并补拉 iStore 依赖（taskd / luci-lib-taskd / luci-lib-xterm），不覆盖任何官方包
+          has_pkg_dir() {
+            find feeds -maxdepth 4 -type d -name "$1" 2>/dev/null | grep -q .
+          }
+          if ! has_pkg_dir "taskd" || ! has_pkg_dir "luci-lib-taskd" || ! has_pkg_dir "luci-lib-xterm"; then
+            echo ">>> 检测到 feeds 缺少 iStore 依赖 (taskd / luci-lib-taskd / luci-lib-xterm)，按需补拉 linkease nas 源..."
+            echo "src-git nas https://github.com/linkease/nas-packages.git;master" >> feeds.conf.default
+            echo "src-git nas_luci https://github.com/linkease/nas-packages-luci.git;main" >> feeds.conf.default
+
+            nas_ok=0
+            for attempt in 1 2 3; do
+              echo ">>> [NAS Feeds Update] 第 ${attempt}/3 次拉取..."
+              if ./scripts/feeds update nas nas_luci; then
+                nas_ok=1
+                break
+              fi
+              rm -rf feeds/nas feeds/nas_luci feeds/nas.index feeds/nas_luci.index tmp
+              sleep 5
+            done
+            [ "$nas_ok" = "1" ] || { echo "错误：iStore 依赖源 nas/nas_luci 连续 3 次更新失败！"; exit 1; }
+
+            ./scripts/feeds install -p nas taskd || true
+            ./scripts/feeds install -p nas_luci luci-lib-taskd luci-lib-xterm || true
+          fi
+        fi
+
         # 动态核验 feeds.conf.default 中所有源索引均完整有效
         for f in $(awk '/^src-/{print $2}' feeds.conf.default); do
           [ -s "feeds/${f}.index" ] || { echo "错误：软件源 ${f} 索引缺失或为空！"; exit 1; }
         done
-
-        ./scripts/feeds install -a
-        ./scripts/feeds install -a -f -p passwall_packages
-        ./scripts/feeds install -a -f -p passwall
 
     - name: 固化可选自定义离线壁纸（若填写直链）
       env:
@@ -392,7 +455,7 @@ jobs:
           uci commit luci
         fi
 
-        # 4. 固定 WAN 出站 TTL/HopLimit（排除 IGMP、组播/广播、ICMPv6，保护 NDP/SLAAC/MLD 与组播）
+        # 4. 固定 WAN 出站 TTL/HopLimit（仅匹配 wan/pppoe-wan，不影响 OpenVPN tun0；排除 IGMP、组播/广播、ICMPv6）
         WAN_DEV=$(uci -q get network.wan.device | tr -d '[:space:]"')
         [ -z "$WAN_DEV" ] && WAN_DEV="wan"
         if [ "$WAN_DEV" = "pppoe-wan" ]; then
@@ -452,6 +515,9 @@ jobs:
           sed -i \
             -e '/\/passwall_packages\//d' \
             -e '/\/passwall\//d' \
+            -e '/\/istore\//d' \
+            -e '/\/nas\//d' \
+            -e '/\/nas_luci\//d' \
             -e '/\/nikki\//d' \
             -e '/\/openclash\//d' \
             -e '/\/kmods\//d' \
@@ -504,10 +570,12 @@ jobs:
         vm.min_free_kbytes=16384
         EOF
 
-    - name: 校验 360 T6GS 并生成配置（PassWall 离线全套 + 炫酷主题 + 全套高频内核模块）
+    - name: 校验 360 T6GS 并生成配置（PassWall + 可选 OpenVPN/iStore + 炫酷主题 + 全套高频内核模块）
       env:
         THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
         PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
+        INCLUDE_OPENVPN: ${{ github.event.inputs.include_openvpn }}
+        INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
         rm -rf tmp
@@ -566,7 +634,7 @@ jobs:
           'CONFIG_PACKAGE_kmod-lib-lz4=y' > /tmp/t6gs-kmods.conf
 
         if [ -f "config/.config" ]; then
-          echo "提示：检测到仓库存在 config/.config，将优先加载自定义配置（如需全新 PassWall 配置请先删除仓库里的 config/.config）"
+          echo "提示：检测到仓库存在 config/.config，将优先加载自定义配置（如需全新默认配置请先删除仓库里的 config/.config）"
           cp config/.config .config
         else
           printf '%s\n' \
@@ -588,6 +656,7 @@ jobs:
             'CONFIG_PACKAGE_ca-bundle=y' \
             'CONFIG_PACKAGE_curl=y' \
             'CONFIG_PACKAGE_ip-full=y' \
+            'CONFIG_PACKAGE_kmod-tun=y' \
             'CONFIG_PACKAGE_zram-swap=y' \
             'CONFIG_PACKAGE_kmod-lib-lz4=y' \
             'CONFIG_PACKAGE_luci-app-ramfree=y' \
@@ -662,6 +731,41 @@ jobs:
           cat /tmp/t6gs-kmods.conf >> .config
         fi
 
+        if [ "$INCLUDE_OPENVPN" = "true" ]; then
+          printf '%s\n' \
+            'CONFIG_PACKAGE_kmod-tun=y' \
+            'CONFIG_PACKAGE_openvpn-openssl=y' \
+            'CONFIG_PACKAGE_luci-app-openvpn=y' \
+            'CONFIG_PACKAGE_luci-i18n-openvpn-zh-cn=y' \
+            '# CONFIG_PACKAGE_luci-app-openvpn-server is not set' \
+            '# CONFIG_PACKAGE_openvpn-mbedtls is not set' \
+            '# CONFIG_PACKAGE_openvpn-wolfssl is not set' >> .config
+        else
+          printf '%s\n' \
+            '# CONFIG_PACKAGE_openvpn-openssl is not set' \
+            '# CONFIG_PACKAGE_luci-app-openvpn is not set' \
+            '# CONFIG_PACKAGE_luci-i18n-openvpn-zh-cn is not set' \
+            '# CONFIG_PACKAGE_luci-app-openvpn-server is not set' >> .config
+        fi
+
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-compat=y' \
+            'CONFIG_PACKAGE_luci-lua-runtime=y' \
+            'CONFIG_PACKAGE_libuci-lua=y' \
+            'CONFIG_PACKAGE_tar=y' \
+            'CONFIG_PACKAGE_mount-utils=y' \
+            'CONFIG_PACKAGE_taskd=y' \
+            'CONFIG_PACKAGE_luci-lib-taskd=y' \
+            'CONFIG_PACKAGE_luci-lib-xterm=y' \
+            'CONFIG_PACKAGE_luci-app-store=y' \
+            'CONFIG_PACKAGE_luci-i18n-store-zh-cn=y' >> .config
+        else
+          printf '%s\n' \
+            '# CONFIG_PACKAGE_luci-app-store is not set' \
+            '# CONFIG_PACKAGE_luci-i18n-store-zh-cn is not set' >> .config
+        fi
+
         case "$THEME_CHOICE" in
           kucat)
             printf '%s\n' \
@@ -698,12 +802,36 @@ jobs:
       env:
         THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
         PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
+        INCLUDE_OPENVPN: ${{ github.event.inputs.include_openvpn }}
+        INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
-        # 自动化解 dnsmasq 冲突、清除 UPnP 残留、禁止旧版 argon-config 与 Argon v3 冲突、关闭 UPX
+        # 自动化解 dnsmasq / openvpn-server 冲突、清除 UPnP 残留、禁止旧版 argon-config、关闭 UPX
         if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config && grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config; then
           echo "检测到 dnsmasq 与 dnsmasq-full 同时勾选，自动关闭基础版 dnsmasq"
           sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config
+        fi
+
+        if [ "$INCLUDE_OPENVPN" = "true" ]; then
+          if grep -qx "CONFIG_PACKAGE_openvpn-openssl=y" .config; then
+            sed -i \
+              -e 's/^CONFIG_PACKAGE_openvpn-mbedtls=y$/# CONFIG_PACKAGE_openvpn-mbedtls is not set/' \
+              -e 's/^CONFIG_PACKAGE_openvpn-wolfssl=y$/# CONFIG_PACKAGE_openvpn-wolfssl is not set/' \
+              .config
+          fi
+        else
+          sed -i \
+            -e 's/^CONFIG_PACKAGE_openvpn-openssl=y$/# CONFIG_PACKAGE_openvpn-openssl is not set/' \
+            -e 's/^CONFIG_PACKAGE_luci-app-openvpn=y$/# CONFIG_PACKAGE_luci-app-openvpn is not set/' \
+            -e 's/^CONFIG_PACKAGE_luci-i18n-openvpn-zh-cn=y$/# CONFIG_PACKAGE_luci-i18n-openvpn-zh-cn is not set/' \
+            .config
+        fi
+
+        if [ "$INCLUDE_ISTORE" != "true" ]; then
+          sed -i \
+            -e 's/^CONFIG_PACKAGE_luci-app-store=y$/# CONFIG_PACKAGE_luci-app-store is not set/' \
+            -e 's/^CONFIG_PACKAGE_luci-i18n-store-zh-cn=y$/# CONFIG_PACKAGE_luci-i18n-store-zh-cn is not set/' \
+            .config
         fi
 
         sed -i \
@@ -712,6 +840,7 @@ jobs:
           -e 's/^CONFIG_PACKAGE_miniupnpd-nftables=y$/# CONFIG_PACKAGE_miniupnpd-nftables is not set/' \
           -e 's/^CONFIG_PACKAGE_miniupnpd-iptables=y$/# CONFIG_PACKAGE_miniupnpd-iptables is not set/' \
           -e 's/^CONFIG_PACKAGE_luci-app-argon-config=y$/# CONFIG_PACKAGE_luci-app-argon-config is not set/' \
+          -e 's/^CONFIG_PACKAGE_luci-app-openvpn-server=y$/# CONFIG_PACKAGE_luci-app-openvpn-server is not set/' \
           -e 's/^CONFIG_XRAY_CORE_COMPRESS_UPX=y$/# CONFIG_XRAY_CORE_COMPRESS_UPX is not set/' \
           -e 's/^CONFIG_SING_BOX_COMPRESS_UPX=y$/# CONFIG_SING_BOX_COMPRESS_UPX is not set/' \
           -e 's/^CONFIG_HYSTERIA_COMPRESS_UPX=y$/# CONFIG_HYSTERIA_COMPRESS_UPX is not set/' \
@@ -729,6 +858,10 @@ jobs:
         ! grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config || { echo "错误：dnsmasq 与 dnsmasq-full 存在冲突，已中止！"; exit 1; }
         ! grep -qE '^CONFIG_PACKAGE_(luci-app-upnp|miniupnpd(-nftables|-iptables)?)=y$' .config || {
           echo "错误：检测到 UPnP 仍处于启用状态，已中止！"
+          exit 1
+        }
+        ! grep -qx "CONFIG_PACKAGE_luci-app-openvpn-server=y" .config || {
+          echo "错误：检测到 luci-app-openvpn-server 启用（25.12 上会与 openvpn-openssl 冲突覆盖 etc/config/openvpn），已中止！"
           exit 1
         }
 
@@ -755,19 +888,56 @@ jobs:
             ;;
         esac
 
-        # PassWall 核心、nftables 透明代理与离线规则库强校验
+        # 可选 OpenVPN 强校验
+        if [ "$INCLUDE_OPENVPN" = "true" ]; then
+          for vpn_pkg in \
+            CONFIG_PACKAGE_openvpn-openssl=y \
+            CONFIG_PACKAGE_luci-app-openvpn=y \
+            CONFIG_PACKAGE_kmod-tun=y; do
+            grep -qx "$vpn_pkg" .config || { echo "错误：OpenVPN 必要组件 ${vpn_pkg} 未生效，已中止！"; exit 1; }
+          done
+          echo ">>> OpenVPN 组件校验通过："
+          grep -E '^CONFIG_PACKAGE_(openvpn-openssl|luci-app-openvpn|luci-i18n-openvpn-zh-cn|kmod-tun)=y$' .config | sort
+        fi
+
+        # 可选 iStore 强校验
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          for store_pkg in \
+            CONFIG_PACKAGE_luci-app-store=y \
+            CONFIG_PACKAGE_luci-compat=y \
+            CONFIG_PACKAGE_luci-lib-taskd=y; do
+            grep -qx "$store_pkg" .config || { echo "错误：iStore 必要组件 ${store_pkg} 未生效，已中止！"; exit 1; }
+          done
+          echo ">>> iStore 组件校验通过："
+          grep -E '^CONFIG_PACKAGE_(luci-app-store|luci-i18n-store-zh-cn|luci-compat|luci-lua-runtime|libuci-lua|taskd|luci-lib-taskd|luci-lib-xterm)=y$' .config | sort
+        fi
+
+        # PassWall 核心与真实运行时依赖强校验
         if [ ! -f "config/.config" ]; then
-          for pw_req in \
+          for req_pkg in \
             CONFIG_PACKAGE_luci-app-passwall=y \
-            CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y \
+            CONFIG_PACKAGE_firewall4=y \
+            CONFIG_PACKAGE_kmod-nft-core=y \
+            CONFIG_PACKAGE_kmod-nft-nat=y \
+            CONFIG_PACKAGE_kmod-nft-tproxy=y \
+            CONFIG_PACKAGE_kmod-nft-socket=y \
             CONFIG_PACKAGE_xray-core=y \
             CONFIG_PACKAGE_chinadns-ng=y \
             CONFIG_PACKAGE_geoview=y \
             CONFIG_PACKAGE_v2ray-geoip=y \
             CONFIG_PACKAGE_v2ray-geosite=y \
             CONFIG_PACKAGE_tcping=y; do
-            grep -qx "$pw_req" .config || { echo "错误：PassWall 必要组件 ${pw_req} 未生效，已中止！"; exit 1; }
+            grep -qx "$req_pkg" .config || { echo "错误：PassWall 必要组件 ${req_pkg} 未生效，已中止！"; exit 1; }
           done
+
+          grep -qE '^CONFIG_PACKAGE_nftables(-json|-nojson)?=y$' .config || {
+            echo "错误：未启用 nftables 用户态工具，PassWall 透明代理将不可用，已中止！"
+            exit 1
+          }
+
+          if ! grep -qx "CONFIG_PACKAGE_dnsmasq_full_nftset=y" .config; then
+            echo "警告：未检测到 CONFIG_PACKAGE_dnsmasq_full_nftset=y，请确认 dnsmasq-full 是否已启用 nftset 支持。"
+          fi
 
           if [ "$PASSWALL_CORES" = "xray_hysteria" ] || [ "$PASSWALL_CORES" = "xray_hysteria_singbox" ]; then
             grep -qx "CONFIG_PACKAGE_hysteria=y" .config || { echo "错误：未启用 hysteria 内核，已中止！"; exit 1; }
@@ -776,11 +946,13 @@ jobs:
             grep -qx "CONFIG_PACKAGE_sing-box=y" .config || { echo "错误：未启用 sing-box 内核，已中止！"; exit 1; }
           fi
 
+          echo ">>> PassWall 实际子选项（用于核对上游 Makefile 符号）："
+          grep -E '^#? ?CONFIG_PACKAGE_luci-app-passwall_.*(Transparent|Nftables|Iptables|INCLUDE_)' .config | sort || true
           echo ">>> PassWall 离线全套组件校验通过："
-          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|luci-app-passwall_Nftables_Transparent_Proxy|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|dns2socks|microsocks)=y$' .config | sort
+          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|ipt2socks|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|dns2socks|microsocks)=y$' .config | sort
         elif grep -qx "CONFIG_PACKAGE_luci-app-passwall=y" .config && grep -qx "CONFIG_PACKAGE_firewall4=y" .config; then
-          grep -qx "CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y" .config || \
-            echo "警告：自定义 config/.config 使用了 firewall4 + PassWall，但未启用 Nftables_Transparent_Proxy！"
+          grep -qE '^CONFIG_PACKAGE_nftables(-json|-nojson)?=y$' .config || \
+            echo "警告：自定义 config/.config 使用了 firewall4 + PassWall，但未检测到 nftables！"
         fi
 
         # 核验关键内核模块已生效
@@ -812,6 +984,8 @@ jobs:
       env:
         THEME_CHOICE: ${{ github.event.inputs.theme_choice }}
         PASSWALL_CORES: ${{ github.event.inputs.passwall_cores }}
+        INCLUDE_OPENVPN: ${{ github.event.inputs.include_openvpn }}
+        INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
         APK_MIRROR: ${{ github.event.inputs.apk_mirror }}
         LAN_IP: ${{ github.event.inputs.lan_ip }}
@@ -834,13 +1008,25 @@ jobs:
 
         get_pkg_ver() {
           mk="$1"
-          [ -f "$mk" ] || { echo "unknown"; return; }
+          [ -n "$mk" ] && [ -f "$mk" ] || { echo "unknown"; return; }
           v=$(sed -nE 's/^(PKG_VERSION|LUCI_PKG_VERSION)[[:space:]]*:=[[:space:]]*([^[:space:]]+).*/\2/p' "$mk" | head -n 1)
           [ -n "$v" ] && echo "$v" || echo "git-$(git -C "$(dirname "$mk")" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         }
 
         PW_CORES=$(grep -E '^CONFIG_PACKAGE_(xray-core|hysteria|sing-box)=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
         WIFI_KMODS=$(grep -E '^CONFIG_PACKAGE_kmod-mt7915.*=y$' .config | sed 's/CONFIG_PACKAGE_//;s/=y//' | tr '\n' ' ')
+        if [ "$INCLUDE_OPENVPN" = "true" ]; then
+          VPN_LABEL="OpenVPN (openvpn-openssl + luci-app-openvpn + zh-cn | kmod-tun built-in)"
+        else
+          VPN_LABEL="Disabled"
+        fi
+        if [ "$INCLUDE_ISTORE" = "true" ]; then
+          ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1)
+          ISTORE_VER=$(get_pkg_ver "$ISTORE_MK")
+          STORE_LABEL="iStore (${ISTORE_VER}, USE_APK) [Note: Official iStore online repo mainly serves x86_64/aarch64; local .apk upload & ImmortalWrt apk feed work]"
+        else
+          STORE_LABEL="Disabled"
+        fi
         case "$THEME_CHOICE" in
           kucat)    THEME_LABEL="KuCat ($(get_pkg_ver package/luci-theme-kucat/Makefile)) + luci-app-kucat-config" ;;
           aurora)   THEME_LABEL="Aurora ($(get_pkg_ver package/luci-theme-aurora/Makefile)) + luci-app-aurora-config" ;;
@@ -855,6 +1041,8 @@ jobs:
           echo "Default LAN IP: ${LAN_IP}/24"
           echo "Default Theme: ${THEME_LABEL} (Fallback: bootstrap)"
           echo "Proxy Suite: PassWall (Backend: fw4/nftables | Cores: ${PW_CORES:-custom} | GeoIP + GeoSite + Geoview + ChinaDNS-NG)"
+          echo "VPN: ${VPN_LABEL}"
+          echo "App Store: ${STORE_LABEL}"
           echo "Wi-Fi 6 Drivers: ${WIFI_KMODS:-check mt7621.mk}"
           echo "Full Kmods Built-in: ${INJECT_FULL_KMODS} (Total: $(wc -l < output/installed-kmods.txt))"
           echo "Tuning: BBR+fq_codel | FullCone=1 | FlowOffload=0 | PacketSteering=1 | IRQBalance=0(Installed) | ZRAM=lz4(AutoFallback) | Conntrack=32768 | MinFree=16MB"
