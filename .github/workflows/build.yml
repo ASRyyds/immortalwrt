@@ -218,6 +218,13 @@ jobs:
         done
         [ "$update_ok" = "1" ] || { echo "错误：feeds 连续 3 次更新失败！"; exit 1; }
 
+        fix_luci_mk() {
+          dir="$1"
+          [ -d "$dir" ] || return 0
+          find "$dir" -name 'Makefile' -type f -exec \
+            sed -i -E 's#include[[:space:]]+(\.\./)+luci\.mk#include $(TOPDIR)/feeds/luci/luci.mk#g' {} +
+        }
+
         need_reindex=0
 
         # 清理可能覆盖官方 25.12 工具链的第三方 golang
@@ -230,17 +237,34 @@ jobs:
           grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH):=' feeds/packages/lang/golang/golang-version.mk || true
         fi
 
-        # 若启用 iStore，检查其 Makefile 兼容性并输出关键版本信息
+        # 彻底清理官方 feeds 中与 PassWall 同名冲突的包（防止 25.12 v2ray-geodata 等定义冲突）
+        for dup in xray-core sing-box hysteria chinadns-ng geoview tcping dns2socks microsocks ipt2socks v2ray-geodata v2ray-geoip v2ray-geosite; do
+          while IFS= read -r dup_dir; do
+            [ -n "$dup_dir" ] || continue
+            echo ">>> 移除官方源冲突包目录：${dup_dir}"
+            rm -rf "$dup_dir"
+            need_reindex=1
+          done <<EOF_DUP
+        $(find feeds/packages -mindepth 2 -maxdepth 2 -type d -name "$dup" 2>/dev/null || true)
+        EOF_DUP
+        done
+        if [ -d "feeds/luci/applications/luci-app-passwall" ]; then
+          rm -rf feeds/luci/applications/luci-app-passwall
+          need_reindex=1
+        fi
+
+        # 修正 iStore 全目录 Makefile 的相对 luci.mk 路径
         if [ "$INCLUDE_ISTORE" = "true" ]; then
+          fix_luci_mk "feeds/istore"
           ISTORE_MK=$(find feeds/istore -name 'Makefile' -path '*/luci-app-store/Makefile' 2>/dev/null | head -n 1)
           if [ -n "$ISTORE_MK" ]; then
-            sed -i 's#include ../../luci.mk#include $(TOPDIR)/feeds/luci/luci.mk#g' "$ISTORE_MK"
             echo ">>> 检测到 iStore Makefile: ${ISTORE_MK}"
             grep -E '^(PKG_VERSION|LUCI_DEPENDS|LUCI_EXTRA_DEPENDS|TARGET_CONFIGURE_OPTS.*USE_APK)' "$ISTORE_MK" || true
           else
             echo "错误：feeds/istore 中未找到 luci-app-store/Makefile！"
             exit 1
           fi
+          need_reindex=1
         fi
 
         clone_pkg() {
@@ -257,9 +281,7 @@ jobs:
             sleep 5
           done
           [ "$ok" = "1" ] || { echo "错误：拉取 ${repo} 失败！"; exit 1; }
-          if [ -f "${dest}/Makefile" ]; then
-            sed -i 's#include ../../luci.mk#include $(TOPDIR)/feeds/luci/luci.mk#g' "${dest}/Makefile"
-          fi
+          fix_luci_mk "$dest"
         }
 
         case "$THEME_CHOICE" in
@@ -288,20 +310,29 @@ jobs:
 
         [ "$need_reindex" = "1" ] && ./scripts/feeds update -i
 
-        # 安装官方与 PassWall 包（先安装，避免后续按需补拉的 nas 源污染官方包）
+        # 安装官方、PassWall 与 iStore 基础包（此时尚未加入 nas/nas_luci，避免污染官方包）
         ./scripts/feeds install -a
         ./scripts/feeds install -a -f -p passwall_packages
         ./scripts/feeds install -a -f -p passwall
 
         if [ "$INCLUDE_ISTORE" = "true" ]; then
-          ./scripts/feeds install -d y -p istore luci-app-store
-
-          # 按需探测并补拉 iStore 依赖（taskd / luci-lib-taskd / luci-lib-xterm），不覆盖任何官方包
-          has_pkg_dir() {
-            find feeds -maxdepth 4 -type d -name "$1" 2>/dev/null | grep -q .
+          find_feed_for_pkg() {
+            pkg="$1"
+            shift
+            for fd in "$@"; do
+              if [ -f "feeds/${fd}.index" ] && grep -qx "Package: ${pkg}" "feeds/${fd}.index"; then
+                echo "$fd"
+                return 0
+              fi
+            done
+            return 1
           }
-          if ! has_pkg_dir "taskd" || ! has_pkg_dir "luci-lib-taskd" || ! has_pkg_dir "luci-lib-xterm"; then
-            echo ">>> 检测到 feeds 缺少 iStore 依赖 (taskd / luci-lib-taskd / luci-lib-xterm)，按需补拉 linkease nas 源..."
+
+          # 若现有源缺少 taskd / luci-lib-taskd / luci-lib-xterm，则按需补拉 nas/nas_luci（仅安装这三个依赖）
+          if ! find_feed_for_pkg "taskd" istore packages >/dev/null \
+            || ! find_feed_for_pkg "luci-lib-taskd" istore luci >/dev/null \
+            || ! find_feed_for_pkg "luci-lib-xterm" istore luci >/dev/null; then
+            echo ">>> 检测到现有 feeds 缺少 iStore 依赖 (taskd / luci-lib-taskd / luci-lib-xterm)，按需补拉 linkease nas 源..."
             echo "src-git nas https://github.com/linkease/nas-packages.git;master" >> feeds.conf.default
             echo "src-git nas_luci https://github.com/linkease/nas-packages-luci.git;main" >> feeds.conf.default
 
@@ -317,9 +348,21 @@ jobs:
             done
             [ "$nas_ok" = "1" ] || { echo "错误：iStore 依赖源 nas/nas_luci 连续 3 次更新失败！"; exit 1; }
 
-            ./scripts/feeds install -p nas taskd || true
-            ./scripts/feeds install -p nas_luci luci-lib-taskd luci-lib-xterm || true
+            fix_luci_mk "feeds/nas"
+            fix_luci_mk "feeds/nas_luci"
+            ./scripts/feeds update -i
           fi
+
+          # 按依赖顺序精准安装：优先使用 istore 源中适配 25.12 APK 的 luci-lib-taskd
+          for dep_pkg in taskd luci-lib-xterm luci-lib-taskd luci-app-store; do
+            src_feed=$(find_feed_for_pkg "$dep_pkg" istore nas nas_luci packages luci || true)
+            if [ -z "$src_feed" ]; then
+              echo "错误：在所有 feeds 索引中均未找到 iStore 必要包 ${dep_pkg}！"
+              exit 1
+            fi
+            echo ">>> 从源 [${src_feed}] 安装 iStore 组件：${dep_pkg}"
+            ./scripts/feeds install -f -p "$src_feed" "$dep_pkg"
+          done
         fi
 
         # 动态核验 feeds.conf.default 中所有源索引均完整有效
@@ -642,6 +685,7 @@ jobs:
             'CONFIG_TARGET_ramips_mt7621=y' \
             'CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs=y' \
             'CONFIG_PACKAGE_firewall4=y' \
+            'CONFIG_PACKAGE_nftables-json=y' \
             'CONFIG_PACKAGE_luci=y' \
             'CONFIG_PACKAGE_luci-theme-bootstrap=y' \
             'CONFIG_PACKAGE_uhttpd=y' \
@@ -755,6 +799,7 @@ jobs:
             'CONFIG_PACKAGE_libuci-lua=y' \
             'CONFIG_PACKAGE_tar=y' \
             'CONFIG_PACKAGE_mount-utils=y' \
+            'CONFIG_PACKAGE_script-utils=y' \
             'CONFIG_PACKAGE_taskd=y' \
             'CONFIG_PACKAGE_luci-lib-taskd=y' \
             'CONFIG_PACKAGE_luci-lib-xterm=y' \
@@ -806,10 +851,15 @@ jobs:
         INCLUDE_ISTORE: ${{ github.event.inputs.include_istore }}
         INJECT_FULL_KMODS: ${{ github.event.inputs.inject_full_kmods }}
       run: |
-        # 自动化解 dnsmasq / openvpn-server 冲突、清除 UPnP 残留、禁止旧版 argon-config、关闭 UPX
-        if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config && grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config; then
-          echo "检测到 dnsmasq 与 dnsmasq-full 同时勾选，自动关闭基础版 dnsmasq"
+        # 1. 自动化解 dnsmasq / openvpn / upnp / argon-config / UPX 冲突
+        if grep -qx "CONFIG_PACKAGE_luci-app-passwall=y" .config && ! grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config; then
+          echo "检测到 PassWall 已启用但未勾选 dnsmasq-full，自动切换为 dnsmasq-full"
+          echo 'CONFIG_PACKAGE_dnsmasq-full=y' >> .config
+          echo 'CONFIG_PACKAGE_dnsmasq_full_nftset=y' >> .config
+        fi
+        if grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config; then
           sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config
+          grep -qE '^# CONFIG_PACKAGE_dnsmasq is not set$' .config || echo '# CONFIG_PACKAGE_dnsmasq is not set' >> .config
         fi
 
         if [ "$INCLUDE_OPENVPN" = "true" ]; then
@@ -848,24 +898,55 @@ jobs:
 
         make defconfig
 
-        # 基础与安全红线强校验
-        grep -qx "CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs=y" .config || { echo "错误：.config 未选中 360t6gs，已中止！"; exit 1; }
-        ! grep -qx "CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "错误：检测到开启了多设备编译，已中止！"; exit 1; }
-        grep -qx "CONFIG_PACKAGE_luci=y" .config || { echo "错误：未勾选 luci，已中止！"; exit 1; }
-        grep -qx "CONFIG_PACKAGE_luci-theme-bootstrap=y" .config || { echo "错误：未勾选兜底 bootstrap 主题，已中止！"; exit 1; }
-        grep -qx "CONFIG_PACKAGE_uhttpd=y" .config || { echo "错误：未勾选 uhttpd（Web 后台将无法访问），已中止！"; exit 1; }
-        grep -qx "CONFIG_PACKAGE_dnsmasq-full=y" .config || { echo "错误：未启用 dnsmasq-full，PassWall 分流将受限，已中止！"; exit 1; }
-        ! grep -qx "CONFIG_PACKAGE_dnsmasq=y" .config || { echo "错误：dnsmasq 与 dnsmasq-full 存在冲突，已中止！"; exit 1; }
-        ! grep -qE '^CONFIG_PACKAGE_(luci-app-upnp|miniupnpd(-nftables|-iptables)?)=y$' .config || {
-          echo "错误：检测到 UPnP 仍处于启用状态，已中止！"
-          exit 1
-        }
-        ! grep -qx "CONFIG_PACKAGE_luci-app-openvpn-server=y" .config || {
-          echo "错误：检测到 luci-app-openvpn-server 启用（25.12 上会与 openvpn-openssl 冲突覆盖 etc/config/openvpn），已中止！"
-          exit 1
+        # 2. 带完整依赖链诊断的强校验函数（一次性列出所有未生效项及原因）
+        FAIL_COUNT=0
+        require_pkg() {
+          sym="$1"
+          label="${2:-$1}"
+          if ! grep -qx "${sym}=y" .config; then
+            echo "错误：${label} (${sym}=y) 未生效！"
+            pkg_name="${sym#CONFIG_PACKAGE_}"
+            echo "  -> .config 当前行：$(grep -E "^#? ?${sym}(=| )" .config || echo '无记录')"
+            if [ -f tmp/.packageinfo ]; then
+              info=$(awk -v p="Package: ${pkg_name}" '
+                $0 == p {found=1}
+                found {print "  -> " $0}
+                found && /^$/ {exit}
+              ' tmp/.packageinfo | head -n 15)
+              if [ -n "$info" ]; then
+                echo "$info"
+              else
+                echo "  -> tmp/.packageinfo 中未收录包 ${pkg_name}（源缺失或 Makefile 语法/路径有误）"
+              fi
+            fi
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+          fi
         }
 
-        # 360 T6GS 无线驱动提醒（MT7905DAN+MT7975DN 对应 mt7915）
+        forbid_pkg() {
+          sym="$1"
+          reason="$2"
+          if grep -qx "${sym}=y" .config; then
+            echo "错误：检测到禁用项 ${sym}=y（${reason}）！"
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+          fi
+        }
+
+        # 基础与安全红线强校验
+        require_pkg "CONFIG_TARGET_ramips_mt7621_DEVICE_qihoo_360t6gs" "目标机型 360 T6GS"
+        forbid_pkg  "CONFIG_TARGET_MULTI_PROFILE" "误开启多设备编译"
+        require_pkg "CONFIG_PACKAGE_luci" "LuCI 后台"
+        require_pkg "CONFIG_PACKAGE_luci-theme-bootstrap" "兜底 bootstrap 主题"
+        require_pkg "CONFIG_PACKAGE_uhttpd" "Web 服务 uhttpd"
+        require_pkg "CONFIG_PACKAGE_dnsmasq-full" "dnsmasq-full"
+        forbid_pkg  "CONFIG_PACKAGE_dnsmasq" "与 dnsmasq-full 冲突"
+        forbid_pkg  "CONFIG_PACKAGE_luci-app-upnp" "隐私策略禁止 UPnP"
+        forbid_pkg  "CONFIG_PACKAGE_miniupnpd" "隐私策略禁止 miniupnpd"
+        forbid_pkg  "CONFIG_PACKAGE_miniupnpd-nftables" "隐私策略禁止 miniupnpd-nftables"
+        forbid_pkg  "CONFIG_PACKAGE_miniupnpd-iptables" "隐私策略禁止 miniupnpd-iptables"
+        forbid_pkg  "CONFIG_PACKAGE_luci-app-openvpn-server" "25.12 上会与 openvpn-openssl 冲突覆盖 etc/config/openvpn"
+
+        # 360 T6GS Wi-Fi 6 驱动提醒
         if ! grep -qx "CONFIG_PACKAGE_kmod-mt7915-firmware=y" .config; then
           echo "警告：未检测到 CONFIG_PACKAGE_kmod-mt7915-firmware=y，请核验 mt7621.mk 中 360 T6GS 的无线驱动定义！"
         else
@@ -876,80 +957,67 @@ jobs:
         # 所选炫酷主题及其配置面板强校验
         case "$THEME_CHOICE" in
           kucat)
-            grep -qx "CONFIG_PACKAGE_luci-theme-kucat=y" .config || { echo "错误：luci-theme-kucat 未生效，已中止！"; exit 1; }
-            grep -qx "CONFIG_PACKAGE_luci-app-kucat-config=y" .config || { echo "错误：luci-app-kucat-config 未生效，已中止！"; exit 1; }
+            require_pkg "CONFIG_PACKAGE_luci-theme-kucat" "KuCat 主题"
+            require_pkg "CONFIG_PACKAGE_luci-app-kucat-config" "KuCat 配置面板"
             ;;
           aurora)
-            grep -qx "CONFIG_PACKAGE_luci-theme-aurora=y" .config || { echo "错误：luci-theme-aurora 未生效，已中止！"; exit 1; }
-            grep -qx "CONFIG_PACKAGE_luci-app-aurora-config=y" .config || { echo "错误：luci-app-aurora-config 未生效，已中止！"; exit 1; }
+            require_pkg "CONFIG_PACKAGE_luci-theme-aurora" "Aurora 主题"
+            require_pkg "CONFIG_PACKAGE_luci-app-aurora-config" "Aurora 配置面板"
             ;;
           argon_v3)
-            grep -qx "CONFIG_PACKAGE_luci-theme-argon=y" .config || { echo "错误：luci-theme-argon 未生效，已中止！"; exit 1; }
+            require_pkg "CONFIG_PACKAGE_luci-theme-argon" "Argon v3 主题"
             ;;
         esac
 
         # 可选 OpenVPN 强校验
         if [ "$INCLUDE_OPENVPN" = "true" ]; then
-          for vpn_pkg in \
-            CONFIG_PACKAGE_openvpn-openssl=y \
-            CONFIG_PACKAGE_luci-app-openvpn=y \
-            CONFIG_PACKAGE_kmod-tun=y; do
-            grep -qx "$vpn_pkg" .config || { echo "错误：OpenVPN 必要组件 ${vpn_pkg} 未生效，已中止！"; exit 1; }
-          done
-          echo ">>> OpenVPN 组件校验通过："
-          grep -E '^CONFIG_PACKAGE_(openvpn-openssl|luci-app-openvpn|luci-i18n-openvpn-zh-cn|kmod-tun)=y$' .config | sort
+          require_pkg "CONFIG_PACKAGE_openvpn-openssl" "OpenVPN (OpenSSL)"
+          require_pkg "CONFIG_PACKAGE_luci-app-openvpn" "OpenVPN LuCI 界面"
+          require_pkg "CONFIG_PACKAGE_kmod-tun" "TUN 内核驱动"
         fi
 
         # 可选 iStore 强校验
         if [ "$INCLUDE_ISTORE" = "true" ]; then
-          for store_pkg in \
-            CONFIG_PACKAGE_luci-app-store=y \
-            CONFIG_PACKAGE_luci-compat=y \
-            CONFIG_PACKAGE_luci-lib-taskd=y; do
-            grep -qx "$store_pkg" .config || { echo "错误：iStore 必要组件 ${store_pkg} 未生效，已中止！"; exit 1; }
-          done
-          echo ">>> iStore 组件校验通过："
-          grep -E '^CONFIG_PACKAGE_(luci-app-store|luci-i18n-store-zh-cn|luci-compat|luci-lua-runtime|libuci-lua|taskd|luci-lib-taskd|luci-lib-xterm)=y$' .config | sort
+          require_pkg "CONFIG_PACKAGE_luci-app-store" "iStore 商店本体"
+          require_pkg "CONFIG_PACKAGE_luci-lib-taskd" "iStore 任务库"
+          require_pkg "CONFIG_PACKAGE_taskd" "iStore 任务守护进程"
+          require_pkg "CONFIG_PACKAGE_luci-lib-xterm" "iStore 终端组件"
+          require_pkg "CONFIG_PACKAGE_luci-compat" "LuCI 兼容层"
         fi
 
         # PassWall 核心与真实运行时依赖强校验
         if [ ! -f "config/.config" ]; then
           for req_pkg in \
-            CONFIG_PACKAGE_luci-app-passwall=y \
-            CONFIG_PACKAGE_firewall4=y \
-            CONFIG_PACKAGE_kmod-nft-core=y \
-            CONFIG_PACKAGE_kmod-nft-nat=y \
-            CONFIG_PACKAGE_kmod-nft-tproxy=y \
-            CONFIG_PACKAGE_kmod-nft-socket=y \
-            CONFIG_PACKAGE_xray-core=y \
-            CONFIG_PACKAGE_chinadns-ng=y \
-            CONFIG_PACKAGE_geoview=y \
-            CONFIG_PACKAGE_v2ray-geoip=y \
-            CONFIG_PACKAGE_v2ray-geosite=y \
-            CONFIG_PACKAGE_tcping=y; do
-            grep -qx "$req_pkg" .config || { echo "错误：PassWall 必要组件 ${req_pkg} 未生效，已中止！"; exit 1; }
+            CONFIG_PACKAGE_luci-app-passwall \
+            CONFIG_PACKAGE_firewall4 \
+            CONFIG_PACKAGE_kmod-nft-core \
+            CONFIG_PACKAGE_kmod-nft-nat \
+            CONFIG_PACKAGE_kmod-nft-tproxy \
+            CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_xray-core \
+            CONFIG_PACKAGE_chinadns-ng \
+            CONFIG_PACKAGE_geoview \
+            CONFIG_PACKAGE_v2ray-geoip \
+            CONFIG_PACKAGE_v2ray-geosite \
+            CONFIG_PACKAGE_tcping; do
+            require_pkg "$req_pkg" "PassWall 组件"
           done
 
-          grep -qE '^CONFIG_PACKAGE_nftables(-json|-nojson)?=y$' .config || {
-            echo "错误：未启用 nftables 用户态工具，PassWall 透明代理将不可用，已中止！"
-            exit 1
-          }
+          if ! grep -qE '^CONFIG_PACKAGE_nftables(-json|-nojson)?=y$' .config; then
+            echo "错误：未启用 nftables 用户态工具，PassWall 透明代理将不可用！"
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+          fi
 
           if ! grep -qx "CONFIG_PACKAGE_dnsmasq_full_nftset=y" .config; then
             echo "警告：未检测到 CONFIG_PACKAGE_dnsmasq_full_nftset=y，请确认 dnsmasq-full 是否已启用 nftset 支持。"
           fi
 
           if [ "$PASSWALL_CORES" = "xray_hysteria" ] || [ "$PASSWALL_CORES" = "xray_hysteria_singbox" ]; then
-            grep -qx "CONFIG_PACKAGE_hysteria=y" .config || { echo "错误：未启用 hysteria 内核，已中止！"; exit 1; }
+            require_pkg "CONFIG_PACKAGE_hysteria" "Hysteria 内核"
           fi
           if [ "$PASSWALL_CORES" = "xray_singbox" ] || [ "$PASSWALL_CORES" = "xray_hysteria_singbox" ]; then
-            grep -qx "CONFIG_PACKAGE_sing-box=y" .config || { echo "错误：未启用 sing-box 内核，已中止！"; exit 1; }
+            require_pkg "CONFIG_PACKAGE_sing-box" "Sing-Box 内核"
           fi
-
-          echo ">>> PassWall 实际子选项（用于核对上游 Makefile 符号）："
-          grep -E '^#? ?CONFIG_PACKAGE_luci-app-passwall_.*(Transparent|Nftables|Iptables|INCLUDE_)' .config | sort || true
-          echo ">>> PassWall 离线全套组件校验通过："
-          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|ipt2socks|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|dns2socks|microsocks)=y$' .config | sort
         elif grep -qx "CONFIG_PACKAGE_luci-app-passwall=y" .config && grep -qx "CONFIG_PACKAGE_firewall4=y" .config; then
           grep -qE '^CONFIG_PACKAGE_nftables(-json|-nojson)?=y$' .config || \
             echo "警告：自定义 config/.config 使用了 firewall4 + PassWall，但未检测到 nftables！"
@@ -958,19 +1026,28 @@ jobs:
         # 核验关键内核模块已生效
         if [ "$INJECT_FULL_KMODS" = "true" ]; then
           for req in \
-            CONFIG_PACKAGE_kmod-nft-core=y \
-            CONFIG_PACKAGE_kmod-nft-tproxy=y \
-            CONFIG_PACKAGE_kmod-nft-socket=y \
-            CONFIG_PACKAGE_kmod-nft-compat=y \
-            CONFIG_PACKAGE_kmod-tun=y \
-            CONFIG_PACKAGE_kmod-wireguard=y \
-            CONFIG_PACKAGE_kmod-sched-cake=y \
-            CONFIG_PACKAGE_kmod-tcp-bbr=y; do
-            grep -qx "$req" .config || { echo "错误：核心内核模块 ${req} 未生效，已中止！"; exit 1; }
+            CONFIG_PACKAGE_kmod-nft-core \
+            CONFIG_PACKAGE_kmod-nft-tproxy \
+            CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_kmod-nft-compat \
+            CONFIG_PACKAGE_kmod-tun \
+            CONFIG_PACKAGE_kmod-wireguard \
+            CONFIG_PACKAGE_kmod-sched-cake \
+            CONFIG_PACKAGE_kmod-tcp-bbr; do
+            require_pkg "$req" "核心内核模块"
           done
-
-          echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config)"
         fi
+
+        if [ "$FAIL_COUNT" -gt 0 ]; then
+          echo "=========================================="
+          echo "强校验共发现 ${FAIL_COUNT} 处异常，已中止构建！请查看上方每项的 .config 与依赖链诊断。"
+          echo "=========================================="
+          exit 1
+        fi
+
+        echo ">>> 全部强校验通过！关键组件清单："
+        grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-i18n-passwall-zh-cn|firewall4|nftables(-json|-nojson)?|dnsmasq-full|dnsmasq_full_nftset|xray-core|hysteria|sing-box|chinadns-ng|geoview|v2ray-geoip|v2ray-geosite|tcping|openvpn-openssl|luci-app-openvpn|luci-app-store|luci-lib-taskd|taskd|luci-theme-(kucat|aurora|argon)|luci-app-(kucat|aurora)-config)=y$' .config | sort
+        echo ">>> 本次最终内置内核模块总数：$(grep -c '^CONFIG_PACKAGE_kmod-.*=y$' .config)"
 
         make download -j$(nproc) || true
         find dl -maxdepth 1 -type f ! -name '*.dl' -size -1024c -exec rm -f {} \;
